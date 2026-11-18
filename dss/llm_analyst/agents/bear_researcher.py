@@ -39,10 +39,20 @@ class BearResearcher(BaseAgent):
 
     output_schema = {
         "verdict": "CONFIRM_SELL / FALSE_ALARM — 是否确认卖出",
-        "confidence": "0.0-1.0",
-        "bearish_signals": ["额外的看跌信号"],
-        "downside_risks": ["下行风险因素"],
-        "reasoning": "详细的空头推理",
+        "confidence": "置信度 0.0-1.0",
+        "bearish_signals": ["额外的看跌信号（字符串数组）"],
+        "downside_risks": ["下行风险因素（字符串数组）"],
+        "reasoning": "详细的空头推理（不得为空）",
+    }
+
+    field_enums = {"verdict": ("CONFIRM_SELL", "FALSE_ALARM")}
+
+    output_example = {
+        "verdict": "CONFIRM_SELL",
+        "confidence": 0.72,
+        "bearish_signals": ["下跌放量、反弹缩量，量价背离", "MA5 下穿 MA10"],
+        "downside_risks": ["板块同步走弱，可能存在连锁下杀"],
+        "reasoning": "除触发信号外，成交额放大但价格继续新低，均线空头排列，下跌有加速迹象。",
     }
 
     def _build_system(self) -> str:
@@ -75,7 +85,9 @@ class BearResearcher(BaseAgent):
 - 明显的假跌破（缩量、关键支撑有效） → FALSE_ALARM, confidence ≥ 0.7
 
 ## 输出要求
-输出严格的 JSON 格式。所有信号必须有数据支撑。
+所有信号必须有数据支撑。
+
+{self._contract_block()}
 """
 
 

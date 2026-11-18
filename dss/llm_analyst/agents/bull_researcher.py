@@ -39,11 +39,22 @@ class BullResearcher(BaseAgent):
 
     output_schema = {
         "verdict": "HOLD / ACCEPT_SELL — 是否应该持有",
-        "confidence": "0.0-1.0",
-        "hold_reasons": ["应该持有的理由"],
-        "quant_signal_weakness": ["量化卖出信号的弱点或盲点"],
-        "key_support_factors": ["关键支撑因素"],
-        "reasoning": "详细的辩护推理",
+        "confidence": "置信度 0.0-1.0",
+        "hold_reasons": ["应该持有的理由（字符串数组）"],
+        "quant_signal_weakness": ["量化卖出信号的弱点或盲点（字符串数组）"],
+        "key_support_factors": ["关键支撑因素（字符串数组）"],
+        "reasoning": "详细的辩护推理（不得为空）",
+    }
+
+    field_enums = {"verdict": ("HOLD", "ACCEPT_SELL")}
+
+    output_example = {
+        "verdict": "HOLD",
+        "confidence": 0.65,
+        "hold_reasons": ["缩量回踩 MA20 未破，属技术性洗盘"],
+        "quant_signal_weakness": ["止损信号由大盘系统性下跌带出，非个股走坏"],
+        "key_support_factors": ["板块龙头资金净流入"],
+        "reasoning": "量化卖出信号由大盘带动，个股缩量且守住 MA20，判断为洗盘。",
     }
 
     def _build_system(self) -> str:
@@ -73,7 +84,9 @@ class BullResearcher(BaseAgent):
 - 如果量化信号明确且你的辩护很弱 → 诚实承认
 
 ## 输出要求
-输出严格的 JSON 格式。所有论点必须有具体数据支撑。
+所有论点必须有具体数据支撑。
+
+{self._contract_block()}
 """
 
 
