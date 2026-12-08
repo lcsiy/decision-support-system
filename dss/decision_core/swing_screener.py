@@ -4,7 +4,9 @@
 筛选顺序: ST股票 → 价格区间 → 流动性(成交额) → 涨跌停
 """
 
+from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from typing import List, Dict, Any, Optional, Set
 import pandas as pd
 from dss.config import Config
@@ -21,6 +23,8 @@ class ScreenResult:
     current_price: float = 0.0
     daily_change_pct: float = 0.0
     amount: float = 0.0
+    volume: float = 0.0
+    list_date: str = ""
     exclude_reason: str = ""
 
 
@@ -40,12 +44,19 @@ class SwingScreener:
         self.min_price = config.SWING_MIN_PRICE
         self.max_price = config.SWING_MAX_PRICE
         self.min_amount = config.SWING_MIN_DAILY_AMOUNT
+        self.min_list_days = config.SWING_MIN_LIST_DAYS
         self.tushare = tushare
         self.stock_filter = StockFilter(FilterConfig(
             exclude_prefixes=config.EXCLUDE_MARKETS,
         ))
+        self.last_funnel: Dict[str, Any] = {}
 
-    def screen(self, trade_date: str = None, limit: int = 200) -> List[ScreenResult]:
+    def screen(
+        self,
+        trade_date: str = None,
+        limit: int = 200,
+        realtime_override: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[ScreenResult]:
         """
         执行全市场预筛选。
 
@@ -62,13 +73,18 @@ class SwingScreener:
 
         # 1. 获取全市场股票
         print("获取股票基础信息...")
+        self.last_funnel = {"data_ok": False, "error": None}
         df_basic = self.tushare.stock_basic()
         if df_basic is None or df_basic.empty:
             print("❌ 无法获取股票列表")
+            self.last_funnel = {"data_ok": False, "error": "stock_basic_empty", "qualified": 0, "returned": 0}
             return []
+
+        funnel: Dict[str, Any] = {"data_ok": True, "error": None, "universe_total": int(len(df_basic))}
 
         # 仅保留沪深A股
         df_basic = df_basic[df_basic['ts_code'].str.endswith(('.SH', '.SZ'))]
+        funnel["after_suffix"] = int(len(df_basic))
         print(f"全市场股票: {len(df_basic)} 只")
 
         # 2. ST过滤
@@ -76,66 +92,94 @@ class SwingScreener:
         df_basic = df_basic[~df_basic['ts_code'].isin(st_set)]
         # ST名称过滤
         df_basic = df_basic[~df_basic.get('name', pd.Series()).str.contains('ST', na=False)]
+        funnel["after_st"] = int(len(df_basic))
         # 排除创业板、科创板、北交所
         exclude = self.stock_filter.config.exclude_prefixes
         for prefix in exclude:
             df_basic = df_basic[~df_basic['ts_code'].str.startswith(prefix)]
+        funnel["after_board"] = int(len(df_basic))
         print(f"ST/板块过滤后: {len(df_basic)} 只")
 
-        # 3. 获取当日行情（实时优先 → 日线兜底）
+        # 3. 获取当日行情（优先复用 orchestrator 的当日全市场实时报价）
         print("获取当日行情...")
-        realtime = self.tushare.batch_fetch_realtime(df_basic['ts_code'].tolist())
-        using_realtime = bool(realtime)
-        if realtime:
-            print(f"  ✅ 实时行情: {len(realtime)} 只")
-            actual_date = trade_date
-        else:
-            realtime, actual_date = self._fallback_daily_prices(
-                df_basic['ts_code'].tolist(), trade_date
-            )
-            date_label = "今天" if actual_date == trade_date else actual_date
+        if realtime_override is not None:
+            realtime = realtime_override
+            using_realtime = bool(realtime)
             if realtime:
-                print(f"  ✅ 日线行情: {len(realtime)} 只 (日期: {date_label})")
+                print(f"  ✅ 复用当日实时行情: {len(realtime)} 只")
             else:
-                print("  ❌ 无法获取价格数据")
-        if not realtime:
-            realtime_df = pd.DataFrame()
+                print("  ❌ 当日实时行情为空（fail-closed，不回退日线）")
         else:
-            realtime_df = pd.DataFrame.from_dict(realtime, orient='index')
+            realtime = self.tushare.batch_fetch_realtime(df_basic['ts_code'].tolist())
+            using_realtime = bool(realtime)
+            if realtime:
+                print(f"  ✅ 实时行情: {len(realtime)} 只")
+                actual_date = trade_date
+            else:
+                realtime, actual_date = self._fallback_daily_prices(
+                    df_basic['ts_code'].tolist(), trade_date
+                )
+                date_label = "今天" if actual_date == trade_date else actual_date
+                if realtime:
+                    print(f"  ✅ 日线行情: {len(realtime)} 只 (日期: {date_label})")
+                else:
+                    print("  ❌ 无法获取价格数据")
+        if not realtime:
+            funnel.update({"data_ok": False, "error": "no_price_data", "qualified": 0, "returned": 0})
+            self.last_funnel = funnel
+            return []
 
-        # 4. 逐条筛选
+        # 4. 逐条筛选（全量遍历，不按接口顺序截断）
         results = []
+        excluded = Counter()
+        age_pass = 0
         for _, row in df_basic.iterrows():
             ts_code = row['ts_code']
             name = row.get('name', '')
-            reason = self._check_basic(row, realtime.get(ts_code, {}))
-            if reason:
-                continue
+            list_date = str(row.get('list_date', '') or '')
 
-            # 提取价格和金额
+            age_reason = self._check_list_age(list_date, trade_date)
+            if age_reason:
+                excluded[f"list_age:{age_reason.split('(')[0]}"] += 1
+                continue
+            age_pass += 1
+
             rt = realtime.get(ts_code, {})
-            price = self._extract_price(rt)
-            amount = self._extract_amount(rt)
+            reason = self._check_basic(row, rt)
+            if reason:
+                excluded[reason.split('(')[0]] += 1
+                continue
 
             results.append(ScreenResult(
                 passed=True,
                 ts_code=ts_code,
                 name=name,
-                current_price=price,
-                amount=amount,
+                current_price=self._extract_price(rt),
+                amount=self._extract_amount(rt),
+                volume=self._extract_volume(rt),
+                list_date=list_date,
             ))
 
-            if len(results) >= limit:
-                break
-
-        print(f"最终候选: {len(results)} 只")
+        # 按流动性排序后再截断：接口顺序不代表任何策略含义
+        results.sort(key=lambda r: (r.amount, r.volume), reverse=True)
+        qualified = len(results)
+        results = results[:limit]
+        funnel.update({
+            "after_list_age": age_pass,
+            "excluded_reasons": dict(excluded),
+            "qualified": qualified,
+            "returned": len(results),
+        })
+        self.last_funnel = funnel
+        print(f"通过硬过滤: {qualified} 只，按成交额取前 {len(results)} 只")
         return results
 
     def _check_basic(self, basic_row: pd.Series,
                      realtime_data: Dict[str, Any]) -> Optional[str]:
-        """检查单只股票是否通过基础筛选"""
+        """检查单只股票是否通过基础筛选（缺失/异常一律拒绝）。"""
         price = self._extract_price(realtime_data)
         amount = self._extract_amount(realtime_data)
+        volume = self._extract_volume(realtime_data)
 
         # 价格过滤
         if price <= 0:
@@ -145,9 +189,11 @@ class SwingScreener:
         if price > self.max_price:
             return f"价格过高({price:.2f}>{self.max_price})"
 
-        # 流动性过滤
-        if 0 < amount < self.min_amount:
-            return f"流动性不足({amount:.0f}<{self.min_amount:.0f})"
+        # 流动性/成交量 fail-closed
+        if amount < self.min_amount:
+            return f"流动性不足或缺数据({amount:.0f}<{self.min_amount:.0f})"
+        if volume <= 0:
+            return "无量或成交量数据缺失"
 
         # 涨跌停检查
         pre_close = self._extract_preclose(realtime_data)
@@ -158,6 +204,21 @@ class SwingScreener:
             if change_pct <= -9.5:
                 return "跌停"
 
+        return None
+
+    def _check_list_age(self, list_date: str, trade_date: Optional[str]) -> Optional[str]:
+        """上市天数检查（默认 365 天，排除次新）。"""
+        if not list_date:
+            return "缺上市日期"
+        if not trade_date:
+            return None
+        try:
+            age = (datetime.strptime(str(trade_date), "%Y%m%d")
+                   - datetime.strptime(list_date, "%Y%m%d")).days
+        except (TypeError, ValueError):
+            return f"上市日期非法({list_date})"
+        if age < self.min_list_days:
+            return f"上市不足{self.min_list_days}天({age}天)"
         return None
 
     @staticmethod
@@ -177,6 +238,19 @@ class SwingScreener:
     def _extract_amount(data: Dict[str, Any]) -> float:
         """从实时数据提取成交额"""
         for field in ['amount', '成交额']:
+            if field in data:
+                try:
+                    val = float(data[field])
+                    if val > 0:
+                        return val
+                except (ValueError, TypeError):
+                    continue
+        return 0.0
+
+    @staticmethod
+    def _extract_volume(data: Dict[str, Any]) -> float:
+        """从实时数据提取成交量"""
+        for field in ['volume', 'vol', '成交量']:
             if field in data:
                 try:
                     val = float(data[field])
@@ -215,6 +289,7 @@ class SwingScreener:
                         results[code] = {
                             'price': close,
                             'amount': amount,
+                            'volume': float(row.get('vol', 0)),
                             'pre_close': float(row.get('pre_close', close)),
                             'pct_chg': float(row.get('pct_chg', 0)),
                         }

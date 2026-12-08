@@ -9,6 +9,8 @@ build/
 
 # Environment
 .env
+.env.*
+!.env.example
 .venv/
 venv/
 
@@ -16,19 +18,34 @@ venv/
 .vscode/
 .idea/
 
-# Testing
+# Testing & tooling caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Claude config (may contain tokens)
+# Local AI agent configs (may contain tokens or machine paths)
 .claude/
+.agents/
+.gemini/
+.codex/
+.cursor/
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Project runtime data
+# Project runtime data & databases
 data/
 logs/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
 
 # Internal design docs (not published)
 docs/

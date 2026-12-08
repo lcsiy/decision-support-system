@@ -165,20 +165,5 @@ def analyze_batch(candidates: List[Dict[str, Any]], max_workers: int = 4) -> Lis
 
 
 def _combined_score(quant: float, llm_result: dict) -> float:
-    """融合量化评分和 LLM 判定。
-
-    - BUY: 量化分 * 1.1 + confidence * 10
-    - HOLD: 量化分 * 1.0
-    - SKIP: 量化分 * 0.5
-    """
-    verdict = llm_result.get("verdict", "HOLD")
-    confidence = float(llm_result.get("confidence", 0.5))
-
-    if verdict == "BUY":
-        multiplier = 1.1 + confidence * 0.1
-    elif verdict == "SKIP":
-        multiplier = 0.5
-    else:
-        multiplier = 1.0
-
-    return round(min(100, quant * multiplier + confidence * 5), 1)
+    """LLM 只做标注，不改变量化分/排名。"""
+    return round(min(100.0, max(0.0, float(quant))), 1)

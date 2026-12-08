@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 class FilterConfig:
     """股票过滤器配置"""
 
-    # 排除的市场前缀（代码前3位）。默认: 688(科创), 300(创业), 8(北交所)
-    exclude_prefixes: List[str] = field(default_factory=lambda: ['688', '300', '8'])
+    # 排除的市场前缀（代码前3位）。默认: 688(科创), 300/301(创业), 8(北交所)
+    exclude_prefixes: List[str] = field(default_factory=lambda: ['688', '300', '301', '8'])
 
     # 包含的市场前缀（如果设置，则只保留这些前缀）
     include_prefixes: List[str] = field(default_factory=lambda: ['600', '000', '001', '002', '003'])

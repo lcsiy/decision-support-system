@@ -18,11 +18,14 @@ v9 变更:
 
 import sys
 import os
+import re
+import json
 import time
 import argparse
 import traceback
 from datetime import datetime, timedelta
-from typing import List, Dict
+from pathlib import Path
+from typing import List, Dict, Any, Optional
 
 # 修复 Windows 控制台编码
 if sys.platform == 'win32':
@@ -41,6 +44,86 @@ from dss.data_layer.tushare_client import TushareClient
 from dss.data_layer.hot_stock_provider import HotStockProvider, HotStock
 from dss.data_layer.minute_data_repo import MinuteDataRepository
 from dss.data_layer.stock_filter import StockFilter, FilterConfig
+
+_TIME_RE = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
+
+
+def build_minute_record(
+    row: Any,
+    ts_code: str,
+    trade_date: str,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """用行情自带时间构造分钟记录。
+
+    ``timestamp`` 取“交易日 + 行情 time”，不再用系统写入时间冒充行情时间；
+    行情 time 缺失/非法时回退系统时间，并把 ``time_source`` 标为 system。
+    """
+    now = now or datetime.now()
+    raw_time = str(row.get("time", "") or "").strip()
+    if _TIME_RE.match(raw_time):
+        parts = raw_time.split(":")
+        hour, minute = int(parts[0]), int(parts[1])
+        second = int(parts[2]) if len(parts) > 2 else 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
+            time_str = f"{hour:02d}:{minute:02d}:{second:02d}"
+            time_source = "quote"
+        else:
+            time_str = now.strftime("%H:%M:%S")
+            time_source = "system"
+    else:
+        time_str = now.strftime("%H:%M:%S")
+        time_source = "system"
+
+    date_str = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
+    return {
+        "timestamp": f"{date_str} {time_str}",
+        "price": float(row.get("price", 0) or 0),
+        "open": float(row.get("open", 0) or 0),
+        "pre_close": float(row.get("pre_close", 0) or 0),
+        "high": float(row.get("high", 0) or 0),
+        "low": float(row.get("low", 0) or 0),
+        "volume": int(float(row.get("volume", 0) or 0)),
+        "amount": float(row.get("amount", 0) or 0),
+        "changepercent": float(row.get("changepercent", 0) or 0),
+        "time": time_str,
+        "quote_date": trade_date,
+        "time_source": time_source,
+    }
+
+
+def load_required_symbols(
+    pool_file: Path,
+    daily_dir: Path,
+    trade_date: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """加载当前持仓 + 当日候选，强制加入采集池。"""
+    trade_date = trade_date or datetime.now().strftime("%Y%m%d")
+    symbols: Dict[str, Dict[str, str]] = {}
+
+    pool_path = Path(pool_file)
+    if pool_path.exists():
+        try:
+            data = json.loads(pool_path.read_text(encoding="utf-8"))
+            for entry in data.get("pool", []):
+                code = entry.get("ts_code")
+                if code:
+                    symbols[code] = {"ts_code": code, "name": entry.get("name") or code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ 读取持仓池失败: {exc}")
+
+    daily_path = Path(daily_dir) / f"{trade_date}_swing.json"
+    if daily_path.exists():
+        try:
+            data = json.loads(daily_path.read_text(encoding="utf-8"))
+            for pick in data.get("new_picks", []):
+                code = pick.get("ts_code")
+                if code:
+                    symbols[code] = {"ts_code": code, "name": pick.get("name") or code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ 读取当日候选失败: {exc}")
+
+    return list(symbols.values())
 
 
 class MinuteCollector:
@@ -66,7 +149,7 @@ class MinuteCollector:
         # 数据层
         self.client = TushareClient(config)
         self.stock_filter = StockFilter(FilterConfig(
-            exclude_prefixes=['688', '300', '8'],
+            exclude_prefixes=['688', '300', '301', '8'],
             exclude_st=False,  # 采集阶段不过滤 ST，仅排除市场
         ))
         self.hot_stocks = HotStockProvider(self.client, self.stock_filter)
@@ -124,10 +207,38 @@ class MinuteCollector:
                 ))
                 existing_codes.add(ws['ts_code'])
 
+        # 合并当前持仓 + 当日候选（强制采集）
+        required = self.load_required_symbols()
+        if required:
+            print(f"📌 持仓/候选强制采集: {len(required)} 只")
+            for item in required:
+                if item["ts_code"] not in existing_codes:
+                    stocks.append(HotStock(
+                        ts_code=item["ts_code"],
+                        name=item["name"],
+                        hot=0,
+                        rank=len(stocks) + 1,
+                    ))
+                    existing_codes.add(item["ts_code"])
+                    print(f"   📌 {item['name']} ({item['ts_code']})")
+
         self.stock_list = stocks
         print(f"股票列表刷新完成: {len(self.stock_list)} 只")
         self._print_top_stocks(20)
         return True
+
+    def load_required_symbols(
+        self,
+        pool_file: Optional[Path] = None,
+        daily_dir: Optional[Path] = None,
+        trade_date: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """加载当前持仓 + 当日候选，强制加入采集池。"""
+        return load_required_symbols(
+            Path(pool_file or self.config.SWING_POOL_FILE),
+            Path(daily_dir or self.config.SWING_DAILY_DIR),
+            trade_date,
+        )
 
     def run_for_minutes(self, minutes: int = 120) -> None:
         """
@@ -184,9 +295,11 @@ class MinuteCollector:
         now = datetime.now()
 
         if session == 'morning':
-            start_h, start_m, end_h, end_m = 9, 30, 11, 30
+            # 09:25 集合竞价 → 11:31 确保 11:30 最后一根
+            start_h, start_m, end_h, end_m = 9, 25, 11, 31
         elif session == 'afternoon':
-            start_h, start_m, end_h, end_m = 13, 0, 15, 0
+            # 13:00 → 15:01 确保 15:00 收盘竞价附近最后一根
+            start_h, start_m, end_h, end_m = 13, 0, 15, 1
         else:
             print(f"❌ 未知的交易时间段: {session}")
             return
@@ -253,26 +366,10 @@ class MinuteCollector:
                         continue
 
                     row = stock_rows.iloc[0]
-                    price = float(row.get('price', 0))
-                    volume = int(float(row.get('volume', 0)))
+                    record = build_minute_record(row, stock.ts_code, today, now=now)
 
-                    if price <= 0 or volume <= 0:
+                    if record['price'] <= 0 or record['volume'] <= 0:
                         continue
-
-                    time_str = str(row.get('time', '')) or now.strftime('%H:%M:%S')
-
-                    record = {
-                        'timestamp': now.strftime('%Y-%m-%d %H:%M:%S'),
-                        'price': price,
-                        'open': float(row.get('open', 0)),
-                        'pre_close': float(row.get('pre_close', 0)),
-                        'high': float(row.get('high', 0)),
-                        'low': float(row.get('low', 0)),
-                        'volume': volume,
-                        'amount': float(row.get('amount', 0)),
-                        'changepercent': float(row.get('changepercent', 0)),
-                        'time': time_str,
-                    }
 
                     self.minute_repo.append_snapshot(today, stock.ts_code, record)
                     success_count += 1

@@ -18,6 +18,7 @@ from dss.llm_analyst.agents.base import _ohlcv_summary, _news_summary
 from dss.llm_analyst.agents.technical import TechnicalAnalyst
 from dss.llm_analyst.agents.news_analyst import NewsSentimentAnalyst
 from dss.llm_analyst.agents.swing_trader import SwingTrader
+from dss.llm_analyst.governance import EvidenceBundle
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,35 @@ def analyze_candidate(
     Returns:
         包含所有Agent结果和最终决策的完整字典。
     """
+    # 证据契约：无 OHLCV/当前价/regime 时禁止 LLM 输出 BUY/SELL
+    current_price = 0.0
+    if ohlcv_df is not None and not getattr(ohlcv_df, "empty", True) and "close" in ohlcv_df.columns:
+        try:
+            current_price = float(ohlcv_df["close"].iloc[-1])
+        except (TypeError, ValueError):
+            current_price = 0.0
+    evidence = EvidenceBundle(
+        ts_code=ts_code,
+        ohlcv_df=ohlcv_df,
+        current_price=current_price,
+        regime=(market_env or {}).get("regime") or (market_env or {}).get("sentiment"),
+    )
+    missing = evidence.missing()
+    if missing:
+        return {
+            "ts_code": ts_code,
+            "quantitative_score": quantitative_score,
+            "combined_score": round(float(quantitative_score), 1),
+            "trader": {
+                "verdict": "SKIP",
+                "confidence": 0.0,
+                "reasoning": f"证据不足({', '.join(missing)})，按契约禁止输出 BUY/SELL",
+                "risk_flags": missing,
+            },
+            "evidence_rejected": True,
+            "evidence_missing": missing,
+        }
+
     # 判断是否在交易时段
     from datetime import datetime
     now = datetime.now()
@@ -205,30 +235,8 @@ def _compute_buy_score(
     tech: object,
     news: object,
 ) -> float:
-    """融合量化评分和多 Agent 结果计算最终评分。"""
-    modifier = 1.0
+    """LLM 只做标注，不改变量化分/排名（见 spec decision-governance）。
 
-    # Trader 判定影响
-    verdict = getattr(trader, "verdict", "HOLD")
-    confidence = getattr(trader, "confidence", 0.5)
-    if verdict == "BUY":
-        modifier = 1.1 + confidence * 0.15
-    elif verdict == "SKIP":
-        modifier = 0.4
-    elif verdict == "HOLD":
-        modifier = 0.9 + confidence * 0.1
-
-    # 技术趋势质量加成
-    trend_quality = tech.raw_output.get("trend_quality", "") if hasattr(tech, "raw_output") else ""
-    if trend_quality == "STRONG":
-        modifier += 0.05
-    elif trend_quality == "BEARISH":
-        modifier -= 0.1
-
-    # 新闻情绪加成
-    sentiment = news.raw_output.get("sentiment", "") if hasattr(news, "raw_output") else ""
-    if sentiment == "POSITIVE":
-        modifier += 0.03
-
-    score = quant_score * modifier + confidence * 5
-    return round(min(100, max(0, score)), 1)
+    保留函数签名兼容旧调用方，但返回量化分本身。
+    """
+    return round(min(100.0, max(0.0, float(quant_score))), 1)

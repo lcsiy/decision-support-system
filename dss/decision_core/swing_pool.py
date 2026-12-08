@@ -11,6 +11,7 @@ from dataclasses import dataclass, asdict
 from typing import List, Dict, Any, Optional
 import pandas as pd
 from dss.config import Config
+from dss.performance.metrics import compute_trade_metrics, dedup_trades
 
 
 @dataclass
@@ -51,9 +52,11 @@ class SwingPool:
     所有数据持久化到 SWING_POOL_FILE。
     """
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, read_only: bool = False):
         self.pool_file = str(config.SWING_POOL_FILE)
-        os.makedirs(os.path.dirname(self.pool_file), exist_ok=True)
+        self.read_only = bool(read_only or getattr(config, "SWING_POOL_READONLY", False))
+        if not self.read_only:
+            os.makedirs(os.path.dirname(self.pool_file), exist_ok=True)
 
     def load(self) -> dict:
         """加载完整池数据"""
@@ -67,9 +70,27 @@ class SwingPool:
 
     def save(self, data: dict) -> None:
         """保存完整池数据"""
+        if self.read_only:
+            raise PermissionError(
+                "SwingPool 已退役为只读导出模式；请使用多策略平台账本或设置 DSS_LEGACY_SWING=1 回滚旧路径"
+            )
+        os.makedirs(os.path.dirname(self.pool_file), exist_ok=True)
         data['generated_at'] = datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
         with open(self.pool_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+
+    def export_readonly(self) -> Dict[str, Any]:
+        """只读导出旧追踪池与历史交易（供退役后审计与迁移核对）。"""
+        data = self.load()
+        history, duplicates = dedup_trades(data.get('trade_history', []))
+        return {
+            'readonly': True,
+            'source_file': self.pool_file,
+            'pool': data.get('pool', []),
+            'trade_history': history,
+            'duplicate_count': len(duplicates),
+            'summary': self.get_summary_stats(),
+        }
 
     def get_active_pool(self) -> List[PoolEntry]:
         """获取当前持仓"""
@@ -83,16 +104,23 @@ class SwingPool:
 
     def add_to_pool(
         self, ts_code: str, name: str, buy_date: str, buy_price: float,
-        composite_score: float = 0.0, factors: Dict[str, float] = None
+        composite_score: float = 0.0, factors: Dict[str, float] = None,
+        strategy_id: str = "swing-legacy", sleeve_id: str = "swing-legacy",
     ) -> None:
-        """添加股票到追踪池"""
+        """添加股票到追踪池（同一代码未清仓时拒绝重复入池）"""
         data = self.load()
+        if any(e.get('ts_code') == ts_code for e in data.get('pool', [])):
+            print(f"⚠️ {ts_code} 已在追踪池中，拒绝重复入池")
+            return
+
         stop_loss = round(buy_price * 0.95, 2)
         take_profit = round(buy_price * 1.10, 2)
 
         entry = {
             'ts_code': ts_code,
             'name': name,
+            'strategy_id': strategy_id,
+            'sleeve_id': sleeve_id,
             'buy_date': buy_date,
             'buy_price': buy_price,
             'buy_composite_score': composite_score,
@@ -113,54 +141,54 @@ class SwingPool:
 
     def execute_sell(
         self, ts_code: str, exit_price: float, reason: str,
-        trade_date: str, confidence: float = 80.0
+        trade_date: str, confidence: float = 80.0,
+        hold_days: Optional[int] = None,
     ) -> None:
-        """执行卖出：从池移除，记录到交易历史"""
+        """执行卖出：移除该代码的所有仓位，并按仓位逐条记录交易历史。"""
         data = self.load()
         pool = data.get('pool', [])
 
-        # 找到对应条目
-        sold_entry = None
-        new_pool = []
-        for entry in pool:
-            if entry['ts_code'] == ts_code:
-                sold_entry = entry
-            else:
-                new_pool.append(entry)
-
-        if sold_entry is None:
+        matches = [e for e in pool if e.get('ts_code') == ts_code]
+        if not matches:
             print(f"⚠️ 池中找不到 {ts_code}")
             return
 
-        data['pool'] = new_pool
+        # 同一代码若因历史 bug 存在多仓，逐条记录，不静默吞掉
+        data['pool'] = [e for e in pool if e.get('ts_code') != ts_code]
+        records = []
+        for sold_entry in matches:
+            buy_price = float(sold_entry.get('buy_price') or 0)
+            pnl_pct = round((exit_price - buy_price) / buy_price * 100, 2) if buy_price > 0 else 0.0
+            record = {
+                'ts_code': ts_code,
+                'name': sold_entry.get('name', ts_code),
+                'strategy_id': sold_entry.get('strategy_id', 'swing-legacy'),
+                'sleeve_id': sold_entry.get('sleeve_id', 'swing-legacy'),
+                'buy_date': sold_entry.get('buy_date', ''),
+                'buy_price': buy_price,
+                'sell_date': trade_date,
+                'sell_price': exit_price,
+                'sell_reason': reason,
+                'sell_confidence': confidence,
+                'hold_days': hold_days if hold_days is not None else sold_entry.get('hold_days', 0),
+                'pnl_pct': pnl_pct,
+                'buy_composite_score': sold_entry.get('buy_composite_score', 0),
+                'buy_factors': sold_entry.get('buy_factors', {}),
+                'highest_reached': sold_entry.get('highest_since_buy', buy_price),
+            }
+            records.append(record)
+            print(
+                f"✅ 已卖出 {ts_code} {record['name']}: {buy_price:.2f} → {exit_price:.2f} "
+                f"({pnl_pct:+.2f}%) [{reason}]"
+            )
 
-        # 计算盈亏
-        buy_price = sold_entry['buy_price']
-        pnl_pct = round((exit_price - buy_price) / buy_price * 100, 2)
-        buy_date = sold_entry['buy_date']
-
-        trade_record = {
-            'ts_code': ts_code,
-            'name': sold_entry['name'],
-            'buy_date': buy_date,
-            'buy_price': buy_price,
-            'sell_date': trade_date,
-            'sell_price': exit_price,
-            'sell_reason': reason,
-            'sell_confidence': confidence,
-            'hold_days': sold_entry.get('hold_days', 0),
-            'pnl_pct': pnl_pct,
-            'buy_composite_score': sold_entry.get('buy_composite_score', 0),
-            'buy_factors': sold_entry.get('buy_factors', {}),
-            'highest_reached': sold_entry.get('highest_since_buy', buy_price),
-        }
-        data.setdefault('trade_history', []).append(trade_record)
+        data.setdefault('trade_history', []).extend(records)
         self.save(data)
-        print(f"✅ 已卖出 {ts_code} {sold_entry['name']}: {buy_price:.2f} → {exit_price:.2f} ({pnl_pct:+.2f}%) [{reason}]")
 
     def log_daily_snapshot(
         self, ts_code: str, date: str, close: float,
-        pct_chg: float, sell_check: Dict[str, Any]
+        pct_chg: float, sell_check: Dict[str, Any],
+        hold_days: Optional[int] = None,
     ) -> None:
         """记录每日快照到追踪池"""
         data = self.load()
@@ -176,7 +204,9 @@ class SwingPool:
                 # 更新最高价和持仓天数
                 if close > entry.get('highest_since_buy', 0):
                     entry['highest_since_buy'] = round(close, 2)
-                entry['hold_days'] = len(entry['daily_log']) - 1  # 减去ENTRY那天
+                entry['hold_days'] = (
+                    hold_days if hold_days is not None else len(entry['daily_log']) - 1
+                )
                 self.save(data)
                 return
 
@@ -192,16 +222,22 @@ class SwingPool:
             return {'total_trades': 0, 'win_count': 0, 'win_rate': 0,
                     'avg_pnl': 0, 'cumulative_pnl': 0}
 
+        # 统计口径去重（历史重复仓不再重复计入胜率/期望）
+        history, _duplicates = dedup_trades(history)
         wins = [t for t in history if t['pnl_pct'] > 0]
         pnls = [t['pnl_pct'] for t in history]
+        metrics = compute_trade_metrics(pnls, weight=1.0 / 3.0)
 
-        return {
+        summary = {
             'total_trades': len(history),
             'win_count': len(wins),
             'win_rate': round(len(wins) / len(history) * 100, 1),
             'avg_pnl': round(sum(pnls) / len(pnls), 2),
+            # 兼容旧字段，但报告不再把它当账户收益
             'cumulative_pnl': round(sum(pnls), 2),
         }
+        summary.update(metrics)
+        return summary
 
     def reindex_hold_days(self) -> None:
         """根据日历重新计算池中所有股票的实际持仓天数"""

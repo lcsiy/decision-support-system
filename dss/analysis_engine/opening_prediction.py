@@ -88,6 +88,8 @@ class OpeningPredictor:
             'high_open_probability': high_open_prob,
             'expected_open_change_pct': float(expected_change),
             'prediction_method': 'two_dimension_model_v88',
+            'calibrated': False,
+            'probability_note': '未校准的线性打分，仅展示；不得作为真实概率或买入门槛',
             'components': {
                 'base_prob': base_prob,
                 'momentum_adj': momentum_adj,
