@@ -93,14 +93,16 @@ def get_tushare_daily_df(
     end_date: Optional[str] = None,
     with_ma: bool = False,
     ma_periods: Tuple[int, ...] = (5, 10, 20, 60),
+    adjustment: str = "none",
 ) -> "pd.DataFrame":
-    """日线 OHLCV DataFrame，可选附加 MA 列。
+    """日线 OHLCV DataFrame，可选附加 MA 列与复权。
 
-    ``ts_code`` 为 tushare 格式 (``600519.SH``)；调用方需先用 ``_to_ts_code()``
-    从 Yahoo 风格 (``.SS`` → ``.SH``) 转换。
-
-    失败时返回空 DataFrame，不抛异常。
+    ``adjustment``: ``none``（默认，兼容旧行为）/ ``qfq`` / ``hfq``。
+    复权缺因子时返回空 DataFrame（fail-closed），不静默用未复权价格。
     """
+    if adjustment not in ("none", "qfq", "hfq"):
+        raise ValueError(f"adjustment 必须是 none/qfq/hfq，当前: {adjustment!r}")
+
     pro = _get_pro()
     kwargs: dict = {"ts_code": ts_code}
     if start_date:
@@ -112,10 +114,42 @@ def get_tushare_daily_df(
         if df is None or df.empty:
             return pd.DataFrame()
         df = df.sort_values("trade_date").reset_index(drop=True)
+
+        if adjustment in ("qfq", "hfq"):
+            factors = get_tushare_adj_factor(ts_code, start_date, end_date)
+            if factors is None or factors.empty:
+                return pd.DataFrame()
+            from dss.data_layer.adjust import apply_hfq, apply_qfq
+
+            df = apply_qfq(df, factors) if adjustment == "qfq" else apply_hfq(df, factors)
+        else:
+            df["adjustment"] = "none"
+
         if with_ma and "close" in df.columns:
             for p in ma_periods:
                 df[f"ma{p}"] = df["close"].rolling(window=p).mean()
         return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def get_tushare_adj_factor(
+    ts_code: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> "pd.DataFrame":
+    """复权因子（qfq/hfq 计算用）。失败返回空 DataFrame。"""
+    pro = _get_pro()
+    kwargs: dict = {"ts_code": ts_code}
+    if start_date:
+        kwargs["start_date"] = _ymd(start_date)
+    if end_date:
+        kwargs["end_date"] = _ymd(end_date)
+    try:
+        df = pro.adj_factor(**kwargs)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        return df.sort_values("trade_date").reset_index(drop=True)
     except Exception:
         return pd.DataFrame()
 

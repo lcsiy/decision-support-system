@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dss"
-version = "9.0.0"
-description = "A股实盘交易决策支持系统 - 超短线尾盘分析与分钟数据采集"
+version = "13.0.0"
+description = "A股多策略交易决策支持系统（v13 平台：每日参考信号 + SQLite v3 模拟账本持久化）"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
@@ -23,6 +23,8 @@ dev = [
 ]
 
 [project.scripts]
+dss-platform = "dss.platform_cli:main"
+dss-swing = "dss.swing_cli:main"
 dss-tail-analysis = "dss.interface_layer.tail_analysis:main"
 dss-minute-collector = "dss.interface_layer.minute_collector:main"
 dss-feedback-loop = "dss.optimization_engine.run_feedback_loop:main"

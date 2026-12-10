@@ -39,11 +39,25 @@ class RiskManager(BaseAgent):
 
     output_schema = {
         "verdict": "SELL / HOLD — 最终卖出决策",
-        "confidence": "0.0-1.0",
+        "confidence": "置信度 0.0-1.0",
         "debate_winner": "BULL / BEAR / TIE — 谁的论点更强",
-        "decisive_factors": ["决定性因素"],
-        "action": "具体操作建议",
-        "reasoning": "详细裁决推理（必须引用双方具体论点）",
+        "decisive_factors": ["决定性因素（字符串数组）"],
+        "action": "具体操作建议（字符串）",
+        "reasoning": "详细裁决推理（必须引用双方具体论点，不得为空）",
+    }
+
+    field_enums = {
+        "verdict": ("SELL", "HOLD"),
+        "debate_winner": ("BULL", "BEAR", "TIE"),
+    }
+
+    output_example = {
+        "verdict": "SELL",
+        "confidence": 0.78,
+        "debate_winner": "BEAR",
+        "decisive_factors": ["从高点回撤已超 1/3，浮盈保护优先", "空头给出量价背离的具体数据"],
+        "action": "今日收盘前减仓离场",
+        "reasoning": "Bull 仅指出均线支撑，未提供量能证据；Bear 指出下跌放量且已跌破 MA10，结合浮盈回撤规则，判 SELL。",
     }
 
     def _build_system(self) -> str:
@@ -89,7 +103,9 @@ class RiskManager(BaseAgent):
 - 连续两天触发卖出信号 → SELL，不再容忍
 
 ## 输出要求
-输出严格的 JSON 格式。必须引用多头和空头研究员的具体的、有说服力的论点。
+必须引用多头和空头研究员的具体的、有说服力的论点。
+
+{self._contract_block()}
 """
 
     def adjudicate(

@@ -42,6 +42,7 @@ class SwingRecorder:
         pool_after: List[str],
         llm_sell_reviews: List[Dict[str, Any]] | None = None,
         llm_buy_analyses: List[Dict[str, Any]] | None = None,
+        funnel: Dict[str, Any] | None = None,
     ) -> str:
         """
         记录每日分析快照。
@@ -72,6 +73,8 @@ class SwingRecorder:
             record['llm_sell_reviews'] = llm_sell_reviews
         if llm_buy_analyses:
             record['llm_buy_analyses'] = llm_buy_analyses
+        if funnel:
+            record['funnel'] = funnel
 
         filepath = os.path.join(self.daily_dir, f'{trade_date}_swing.json')
         with open(filepath, 'w', encoding='utf-8') as f:

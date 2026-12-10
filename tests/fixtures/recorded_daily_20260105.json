@@ -1,0 +1,4 @@
+[
+  {"trade_date": "20260105", "ts_code": "000001.SZ", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2, "vol": 100000, "amount": 1020000.0, "pct_chg": 2.0},
+  {"trade_date": "20260105", "ts_code": "000002.SZ", "open": 20.0, "high": 20.5, "low": 19.8, "close": 19.9, "vol": 200000, "amount": 3980000.0, "pct_chg": -0.5}
+]

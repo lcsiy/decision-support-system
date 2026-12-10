@@ -449,9 +449,9 @@ class TushareClient:
 
     def daily_with_ma(
         self, ts_code: str, start_date: str = None, end_date: str = None,
-        ma_periods: list = None,
+        ma_periods: list = None, adjustment: str = "none",
     ) -> pd.DataFrame:
-        """获取日K线+均线 (自包含实现)"""
+        """获取日K线+均线 (自包含实现)；adjustment=none/qfq/hfq。"""
         if ma_periods is None:
             ma_periods = [5, 10, 20, 60]
         if start_date is None:
@@ -459,7 +459,10 @@ class TushareClient:
         if end_date is None:
             end_date = self.today_str()
         code = _to_ts_code(ts_code)
-        df = get_tushare_daily_df(code, start_date, end_date, with_ma=True, ma_periods=tuple(ma_periods))
+        df = get_tushare_daily_df(
+            code, start_date, end_date, with_ma=True,
+            ma_periods=tuple(ma_periods), adjustment=adjustment,
+        )
         self._api_calls += 1
         return df
 

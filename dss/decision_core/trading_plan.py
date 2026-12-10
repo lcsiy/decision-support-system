@@ -59,16 +59,16 @@ class TradingPlanGenerator:
         high_open_prob = next_day_prediction.get('high_open_probability', 50)
         risk_level = risk_assessment.get('risk_level', 'medium')
 
-        # 建议等级
-        if comprehensive_score >= self.STRONG_BUY_SCORE and high_open_prob >= self.STRONG_BUY_PROB:
+        # 建议等级：只看综合评分/风险；未校准的“高开概率”不再参与门槛
+        if comprehensive_score >= self.STRONG_BUY_SCORE:
             recommendation = '强烈建议'
             confidence = '高'
             position_pct = '15-20%'
-        elif comprehensive_score >= self.BUY_SCORE and high_open_prob >= self.BUY_PROB:
+        elif comprehensive_score >= self.BUY_SCORE:
             recommendation = '建议'
             confidence = '中高'
             position_pct = '10-15%'
-        elif comprehensive_score >= self.CAUTIOUS_SCORE and high_open_prob >= self.CAUTIOUS_PROB:
+        elif comprehensive_score >= self.CAUTIOUS_SCORE:
             recommendation = '谨慎建议'
             confidence = '中'
             position_pct = '5-10%'
@@ -94,5 +94,10 @@ class TradingPlanGenerator:
             'stop_loss_pct': f"-{stop_loss_pct}%",
             'stop_loss_price': f"{stop_loss_price:.2f}",
             'high_open_probability': f"{high_open_prob:.1f}%",
+            'probability_note': next_day_prediction.get(
+                'probability_note', '未校准的打分，仅展示，不参与买入判定'
+            ),
+            'research_only': True,
+            'research_note': '旧尾盘策略已隔离为研究模块，不进入 swing 实盘买入门槛',
             'risk_level': risk_level,
         }

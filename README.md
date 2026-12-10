@@ -1,348 +1,332 @@
-# 决策支持系统 v11.1
+# DSS — A 股多策略交易决策支持平台（v13.0）
 
-## 项目概述
+> **定位**：面向 A 股主板的模块化单体（Modular Monolith）多策略交易决策支持系统，采用 **DDD 限界上下文 + 六边形架构（Ports & Adapters）** 设计，同时可作为独立 CLI 与 [OpenClaw Skill](SKILL.md) 运行。
+>
+> **运行边界**：当前未接入真实券商自动下单。系统默认以 `TRADING_MODE=paper` 运行——每日产出人工交易参考报告，并将模拟成交、持仓与净值幂等持久化至 SQLite v3 账本（`data/decisions.db`）用于复盘与策略迭代；`live` 模式显式 fail-closed（抛出 `NotImplementedError`）；旧版 `SwingOrchestrator` 仅作为应急回滚路径保留（`--legacy` / `DSS_LEGACY_SWING=1`）。
 
-A股实盘交易辅助系统，提供超短线尾盘分析、短线交易追踪池、分钟级数据采集和反馈优化闭环。
+---
 
-v11.1 重构：LLM 交互层按 Claude Code 的 StructuredOutput 原理改造——**强制 JSON 输出 + 必需字段校验 + 失败重试 + fail-fast**，从机制上消除 LLM 输出字段漂移导致的静默误判。
-v11.0 解耦：数据层与 LLM 配置不再依赖 [TradingAgents](https://github.com/TauricResearch/TradingAgents) 项目（仅保留其多 Agent 协作的**设计思想**参考），全部由本 skill 自包含实现。
+## 1. 系统架构
 
-## 系统架构（5+1层）
+### 1.1 六边形分层架构总览
 
+系统遵循**依赖倒置原则（DIP）**：核心领域层零外部依赖，应用用例与可插拔策略仅面向 `dss/ports/` 声明的 Protocol 接口编程；基础设施适配器通过组合根（[bootstrap.py](dss/bootstrap.py) / [platform_cli.py](dss/platform_cli.py)）按运行模式注入，确保同一策略在 `backtest` / `off` / `shadow` / `paper` 间**只替换适配器、不改一行策略代码**。
+
+```mermaid
+flowchart TB
+    subgraph Driving["Driving Adapters · 入口与调度层"]
+        CLI["CLI 入口 (platform_cli / swing_cli)"]
+        Skill["OpenClaw Skill (SKILL.md)"]
+        Ops["运维与研究脚本 (scripts/)"]
+    end
+
+    subgraph Composition["Composition Root · 装配与守卫"]
+        Boot["平台装配器 (bootstrap.py)"]
+        Guard["交易模式与熔断守卫 (TradingGuard / KillSwitch)"]
+    end
+
+    subgraph AppKernel["Application & Kernel · 应用编排层"]
+        UC["用例编排 (GenerateSignals / AllocateCapital / ReviewPositions / RunDailyCycle)"]
+        Kernel["交易内核 (TradingKernel / StrategyRegistry / EventBus)"]
+        RegimeSvc["市场环境与数据审计 (regime_service / data_audit)"]
+        Features["统一特征面板引擎 (analysis_engine/features)"]
+    end
+
+    subgraph Strategies["Pluggable Strategies · 可插拔策略层"]
+        S1["reversal-lowliq-v1"]
+        S2["trend-pullback-v2"]
+        S3["momentum-daily-v2"]
+        S4["oversold-reversal-v2"]
+    end
+
+    subgraph Core["Core Domain & Ports · 领域核心与端口"]
+        Domain["纯领域模型 (Bar / Signal / OrderIntent / Position / Regime / Risk / KillSwitch)"]
+        Ports["端口协议 (MarketDataPort / BrokerPort / LedgerPort / ClockPort / CalendarPort / StrategyPort)"]
+    end
+
+    subgraph Driven["Driven Adapters · 基础设施适配器"]
+        PMD["PlatformMarketDataAdapter (本地仓 + 盘中实时合成)"]
+        WMD["WarehouseMarketDataAdapter (回测只读本地仓)"]
+        LedgerAdp["SqliteLedgerAdapter (账本 v3 + UnitOfWork)"]
+        SimBroker["SimBroker (A 股 T+1 / 费用模拟)"]
+        SysClock["SystemClock / Notifier"]
+    end
+
+    subgraph Infra["External & Storage · 数据源与持久化"]
+        Tushare["Tushare 批量 API & 盘中实时报价"]
+        WhDB[("行情本地仓 data/warehouse/market.db")]
+        LedgerDB[("交易账本 v3 data/decisions.db")]
+        Reports["日报与审计产物 (data/reports / data/audit)"]
+    end
+
+    CLI --> Boot
+    Skill --> CLI
+    Ops --> Boot
+    Boot --> Guard
+    Boot --> AppKernel
+    Boot --> Driven
+
+    AppKernel --> Core
+    Strategies --> Core
+    Kernel --> Strategies
+    AppKernel -. "通过 Port 接口调用" .-> Ports
+    Driven -. "实现 Port 接口" .-> Ports
+
+    PMD --> Tushare
+    PMD --> WhDB
+    WMD --> WhDB
+    LedgerAdp --> LedgerDB
+    CLI --> Reports
 ```
-dss/                                # Python 包
-│
-├── config.py                       # 全局配置 — 所有模块唯一配置源
-├── swing_cli.py                    # 短线交易 CLI 入口
-│
-├── data_layer/                     # 数据层 — 自包含 tushare 实现（独立 token）
-│   ├── tushare_vendor.py           # 🆕 Tushare 厂商函数层 — 全部 tushare SDK 调用
-│   ├── tushare_client.py          # TushareClient — v11 委托本地 vendor
-│   ├── hot_stock_provider.py       # HotStockProvider — 热榜获取+回溯+过滤
-│   ├── minute_data_repo.py         # MinuteDataRepository — 分钟CSV读写
-│   └── stock_filter.py            # StockFilter — 前缀/ST/市场过滤
-│
-├── analysis_engine/                 # 分析引擎层
-│   ├── technical_momentum.py       # 尾盘: 技术动量 (60%)
-│   ├── sentiment.py                # 尾盘: 情绪面 (40%)
-│   ├── opening_prediction.py       # 尾盘: 次日开盘预测
-│   ├── overnight_risk.py           # 尾盘: 过夜风险评估
-│   ├── swing_types.py              # 短线: 共享数据类型
-│   ├── swing_trend.py              # 短线: 趋势分析 (MA排列/斜率/一致性)
-│   ├── swing_momentum.py           # 短线: 动量分析 (多周期收益/相对强度)
-│   ├── swing_volume.py             # 短线: 量能分析 (量比/量价配合)
-│   ├── swing_risk.py               # 短线: 风险分析 (ATR/回撤/Beta)
-│   └── swing_composite.py          # 短线: 5维度综合评分
-│
-├── llm_analyst/                     # LLM 分析增强层 (v11.1 — 强制结构化输出 + fail-fast)
-│   ├── client.py                   # LLM 客户端（DSS_* 独立配置，兼容旧变量名）
-│   ├── swing_analyst.py            # 批量并行 LLM 尽调 + 量化/LLM 融合
-│   └── sell_advisor.py             # LLM 卖出信号二次审查
-│
-├── decision_core/                   # 决策核心层
-│   ├── trading_plan.py             # 尾盘: 交易计划生成
-│   ├── stock_screener.py           # 尾盘: 预筛选流水线
-│   ├── swing_screener.py           # 短线: 全市场预筛选
-│   ├── swing_pool.py               # 短线: 追踪池状态管理 + 卖出信号
-│   └── swing_plan.py               # 短线: 买入计划
-│
-├── optimization_engine/             # 优化引擎层
-│   ├── feedback_recorder.py        # 尾盘: 推荐记录 + 验证
-│   ├── feedback_verifier.py        # 尾盘: 盈亏验证
-│   ├── feedback_optimizer.py       # 尾盘: 权重优化
-│   ├── run_feedback_loop.py        # 尾盘: 闭环运行器 CLI
-│   └── swing_recorder.py           # 短线: 每日分析快照 + 交易汇总
-│
-└── interface_layer/                 # 接口层
-    ├── tail_analysis.py            # TailAnalysisOrchestrator — 尾盘
-    ├── minute_collector.py         # MinuteCollector — 分钟采集
-    ├── report_formatter.py         # ReportFormatter — 尾盘报告
-    ├── swing_orchestrator.py       # SwingOrchestrator v10 — 短线主编排器
-    └── swing_report.py             # SwingReportFormatter — 短线报告
+
+### 1.2 依赖方向与自动化架构守卫
+
+架构边界不仅停留在文档约定，而是通过 [test_dependency_rules.py](tests/test_architecture/test_dependency_rules.py) 和 [test_anti_patterns.py](tests/test_architecture/test_anti_patterns.py) 在 pytest 中做 **AST 静态检查**，任何违规直接阻断 CI：
+
+| 层级 | 允许依赖 | 显式禁止（CI 强制拦截） |
+|---|---|---|
+| `dss/domain/` | 仅 Python 标准库 + `dss.domain.*` | 禁止一切第三方库（含 `pandas`/`numpy`/`tushare`/`sqlite3`） |
+| `dss/application/` | `domain` / `ports` / 纯分析模块 | 禁止导入 `dss.adapters`、`tushare`、`sqlite3`、`dss.ledger` |
+| `dss/strategies/` | `domain` / `ports` / `strategies.common` | 禁止导入基础设施适配器，**禁止出现 `if backtest` / `if is_backtest` 分支** |
+| `dss/adapters/` | 实现 `dss/ports/`，隔离所有外部 I/O | 外部接口异常统一转换为 `DataUnavailable`，禁止静默回退 T-1 |
+
+### 1.3 限界上下文（Bounded Contexts）
+
+| 限界上下文 | 核心包路径 | 职责边界 |
+|---|---|---|
+| **Market Data & Quality** | `dss/data_layer/`, `dss/adapters/platform_market_data.py` | 批量优先拉取与本地缓存、市场宽度计算、盘中实时合成、时点新鲜度与防未来函数校验 |
+| **Regime & Features** | `dss/analysis_engine/`, `dss/application/regime_service.py` | 截面技术特征面板计算、`uptrend`/`range`/`downtrend`/`crisis` 市场状态与策略级 Regime Policy |
+| **Strategy & Signal** | `dss/strategies/`, `dss/kernel/registry.py`, `config/strategies.json` | 声明式策略清单加载、主板合规过滤、边缘成本筛选（Edge > 往返成本）、每日信号预算与冷却期 |
+| **Portfolio & Risk** | `dss/domain/portfolio.py`, `dss/domain/risk.py`, `dss/application/use_cases.py` | 多策略 Sleeve 资金权重、ATR 风险单元定仓、同股去重、行业集中度与高相关性持仓上限 |
+| **Execution & Ledger** | `dss/ledger/`, `dss/adapters/sqlite_ledger.py`, `dss/adapters/sim_broker.py` | A 股 T+1/整手/涨跌停约束、双边费用滑点模型、SQLite v3 幂等账本与净值快照 |
+| **Backtest & Validation** | `dss/backtest/`, `dss/performance/` | 本地仓全量回测、Walk-Forward 样本外验证、组合归因、晋级闸门与纸面偏差报告 |
+| **Governance & Controls** | `dss/controls/`, `dss/domain/kill_switch.py`, `dss/governance/`, `dss/ops/` | `TRADING_MODE` 守卫、账户/Sleeve/标的级 Kill-Switch、决策审计日志、数据库备份与运维日报 |
+
+---
+
+## 2. 每日执行主链路（盘中实时 vs 盘后本地仓）
+
+每日主入口 `platform_cli run` 的核心原则是 **Fail-Closed（宁可停手，绝不使用过期或污染数据做决策）** 与 **先卖后买（卖出审查优先释放现金）**：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Trigger as 触发器 (CLI / OpenClaw 14:30)
+    participant CLI as platform_cli.run_platform_daily
+    participant Guard as TradingGuard & KillSwitch
+    participant MD as PlatformMarketDataAdapter
+    participant Reg as build_regime_snapshot
+    participant Strat as StrategyRegistry (4 策略)
+    participant Alloc as AllocateCapital
+    participant Ledger as SqliteLedgerAdapter (v3)
+
+    Trigger->>CLI: run [--date YYYYMMDD] [--dry-run]
+    CLI->>Guard: 校验 TRADING_MODE 与 kill_switch 状态
+    CLI->>MD: snapshot(trade_date, as_of=ISO_NOW)
+    alt 本地仓已有当日收盘 daily
+        MD->>MD: _snapshot_from_warehouse (读取本地仓并计算特征)
+    else 盘中尚无当日 EOD (如 14:30)
+        MD->>MD: 拉取全市场实时报价 + 上证指数 sh000001
+        MD->>MD: 校验报价日期 == trade_date (过期则抛 DataUnavailable)
+        MD->>MD: 内存合成当日 Bar + 延续 T-1 市值与 ST 状态
+    end
+    MD->>Reg: 校验无未来行 (trade_date <= as_of_ymd) 并计算 Regime
+    alt 关键行情或指数缺失 / 未来行污染
+        Reg-->>CLI: 抛出 DataUnavailable
+        CLI->>CLI: blocked_by_data=True, regime=crisis, 写入告警, 禁止新开仓
+    else 数据完整 (data_complete=True)
+        MD-->>CLI: 返回统一 MarketSnapshot
+        CLI->>Strat: 1. ReviewPositions 审查现有持仓 (T+1 / 停牌 / 跌停校验)
+        Strat-->>CLI: 卖出指令 (STOP_LOSS / TRAIL / TARGET / TIME_STOP)
+        CLI->>Strat: 2. GenerateSignals 生成各策略买入候选
+        CLI->>Alloc: 3. 组合分配 (去重 / 行业上限 / 相关性上限 / Sleeve 预算)
+        Alloc-->>CLI: 批准的 OrderIntent + 拦截原因明细
+    end
+    opt mode=paper 且非 dry_run 且未触发 KillSwitch
+        CLI->>Ledger: 幂等写入 orders / fills / positions / decisions / equity_snapshots
+    end
+    CLI-->>Trigger: 落盘 platform_daily_YYYYMMDD.{md,json}
 ```
 
-### 设计原则
+关键工程保证：
+- **时间契约统一**：系统统一以 ISO-8601（`SystemClock.now_iso()`）传递 `as_of`，所有时间边界判断统一规范化为 8 位 `YYYYMMDD` 后比较，避免字典序错位误判未来行或漏读历史宽度，同时保留严格的 anti-lookahead 检查。
+- **盘中指数与参考数据安全**：实时指数显式请求 `sh000001`（带价格 > 500 校验，防止 `000001.SH` 误命中平安银行），当日尚无 `daily_basic`/`stock_st` 时在内存中延续最近已完成交易日（T-1）快照并叠加实时名称 `ST`/`退` 识别，不污染本地历史表。
+- **幂等性**：同一交易日重复执行 `platform_cli run` 依托 `client_order_id` 唯一约束与已有开仓检查，不会产生重复订单或重复持仓。
 
-1. **依赖注入**: 所有组件通过构造函数接收依赖，无全局状态
-2. **单一入口**: `TushareClient` → `tushare_vendor` 自包含实现，零外部项目依赖
-3. **纯分析函数**: `analysis_engine` 模块只做计算，不做 I/O
-4. **Config 唯一源**: `dss.config.Config` 从 `.env` 加载
-5. **LLM fail-fast** (v11.1): LLM 输出校验失败 → 抛错终止，绝不静默默认
-   （仅网络超时可降级，且显式标注"非 LLM 判定"）
+---
 
-### 数据流 (v11)
+## 3. 策略清单与运行模式
 
-```
-[热榜] → HotStockProvider → [筛选] → TushareClient(自包含 vendor) → [批量数据]
-                                                                          ↓
-    SwingOrchestrator ←── 4维量化评分 ←── 各分析器 ←─────────────────────┘
-              ↓
-    Top10 → LLM 二次尽调 (并行) → 融合评分 → Top3 买入
-              ↓
-    追踪池审查 → 量化卖出信号 → LLM 二次确认 → 执行卖出/否决
-              ↓
-    SwingRecorder → [每日快照 + LLM记录 + 交易汇总]
+### 3.1 策略清单（[config/strategies.json](config/strategies.json)）
+
+| Strategy ID | Sleeve | 状态 | 持仓周期 | 资金权重 | Regime Policy | 每日上限 / 冷却 | 核心逻辑 |
+|---|---|---|---|---:|---|---|---|
+| `reversal-lowliq-v1` | `reversal-lowliq` | **启用** | 1–5 日 | 20% | `reversal-v1` | 3 / 5 日 | 主板低成交额组（后 30%）+ 20 日超跌横截面反转，仅 `uptrend`/`range` 交易 |
+| `trend-pullback-v2` | `trend-pullback-v2` | **启用** | 1–10 日 | 40% | `momentum-v1` | 3 / 5 日 | MA20 > MA60 相对强趋势股回踩 MA5/MA10 止跌阳线，含 ATR 止损与移动保本 |
+| `momentum-daily-v2` | `momentum-daily-v2` | **启用** | 1–2 日 | 20% | `momentum-v1` | 3 / 5 日 | 成本感知动量突破，`strategic_score >= 40` 且放量突破，严格控换手 |
+| `oversold-reversal-v2` | `oversold-v2` | **启用** | 1–5 日 | 20% | `oversold-v1` | 3 / 5 日 | 上市 ≥ 1 年主板超跌反弹，基于 RSI 与风控单元退出 |
+| `momentum-daily-v1` / `trend-pullback-v1` / `oversold-reversal-v1` | — | 停用 | — | — | — | — | v1 历史基线策略，保留代码供回测对照 |
+
+### 3.2 运行模式矩阵
+
+| `TRADING_MODE` | 行情源 | 执行行为 | SQLite v3 账本写入 | 适用场景 |
+|---|---|---|---|---|
+| `backtest` | `WarehouseMarketDataAdapter`（只读本地仓） | `SimBroker` 历史撮合 | 独立回测库 | 策略研发、Walk-Forward 与消融回测 |
+| `off` | `PlatformMarketDataAdapter` | 仅生成报告 | 不写入 | 纯观察 / 排障 |
+| `shadow` | `PlatformMarketDataAdapter` | 仅生成信号与对照审计 | 不写成交 | 新旧策略影子对照 |
+| `paper` *(默认)* | `PlatformMarketDataAdapter` | 输出人工参考 + 模拟成交 | **写入 `data/decisions.db`** | 日常决策辅助与模拟盘绩效跟踪 |
+| `live` | — | **Fail-Closed**（`NotImplementedError`） | 禁止 | 未接入真实券商适配器前显式阻断 |
+
+---
+
+## 4. 数据与持久化架构
+
+系统采用**分析读仓与交易账本分离**的双 SQLite 设计（均开启 WAL 并兼容 WSL/9p 环境降级）：
+
+1. **行情本地仓（`data/warehouse/market.db`）**
+   - 核心表：`daily`、`index_daily`、`daily_basic`、`stock_basic`、`stock_st`、`suspend`、`breadth`、`trade_cal`、`data_status`。
+   - 设计原则：全市场数据按 `trade_date` 或日期区间**批量拉取并幂等落仓**（[TushareBatchClient](dss/data_layer/batch_client.py) 内置限流与缓存）；回测严格只读本地仓，禁止逐股/逐 bar 实时请求。
+2. **交易账本 v3（`data/decisions.db`，定义见 [schema.py](dss/ledger/schema.py)）**
+   - 核心表：`positions`、`orders`、`fills`、`decisions`、`equity_snapshots`、`data_snapshots`、`schema_version`。
+   - 全链路归属：所有持仓、订单、成交、决策均携带 `strategy_id` 与 `sleeve_id`。
+   - 历史隔离：从旧追踪池导入的历史成交标记为 `legacy=1`（`strategy_id='swing-legacy'`），绩效统计默认分离展示，不污染新平台评估。旧 `data/swing/swing_pool.json` 已切为只读退休状态（`SwingPool(read_only=True)`）。
+
+---
+
+## 5. 仓库目录结构
+
+```text
+decision-support-system/
+├── config/
+│   └── strategies.json              # 多策略声明式清单与启用开关
+├── dss/
+│   ├── platform_cli.py              # v13 平台统一 CLI（run / pool / history / status / buy / sell / export-legacy）
+│   ├── swing_cli.py                 # 短线 CLI（默认路由至 platform_cli；--legacy / DSS_LEGACY_SWING=1 回滚旧链）
+│   ├── bootstrap.py                 # 组合根：按 mode 装配 Adapter / Kernel / UseCases
+│   ├── config.py                    # 唯一配置源（加载 .env）
+│   ├── domain/                      # 纯领域模型（零第三方依赖：models / portfolio / regime / risk / kill_switch）
+│   ├── ports/                       # 六边形端口 Protocol（market_data / broker / ledger / clock / calendar / strategy / llm / notifier）
+│   ├── application/                 # 用例与领域服务（use_cases / regime_service / order_service / data_audit / shadow）
+│   ├── kernel/                      # 平台内核（TradingKernel / StrategyRegistry / EventBus / manifest / config_hash）
+│   ├── adapters/                    # 端口适配器（PlatformMarketDataAdapter / WarehouseMarketDataAdapter / SqliteLedgerAdapter / SimBroker / SystemClock）
+│   ├── strategies/                  # 可插拔策略实现与共享过滤（reversal_lowliq / trend_pullback_v2 / momentum_v2 / oversold_reversal_v2）
+│   ├── data_layer/                  # Tushare 批量客户端、限流缓存、本地仓、市场宽度、交易日历、数据状态
+│   ├── analysis_engine/             # 统一特征面板（features.py）与市场状态分类器（market_regime.py）
+│   ├── ledger/                      # SQLite schema v3、UnitOfWork、A 股费用与执行模型、旧数据导入
+│   ├── backtest/                    # 本地仓回测引擎、Walk-Forward、晋级闸门、纸面偏差报告
+│   ├── controls/                    # TradingGuard（模式守卫与 Kill-Switch 文件联动）
+│   ├── governance/                  # 决策审计、规则注册与回滚控制
+│   ├── performance/                 # 策略与组合绩效归因统计
+│   ├── ops/                         # 数据备份与运维辅助
+│   ├── llm_analyst/                 # LLM 结构化分析增强模块（保留供旧链路/专项研究使用）
+│   ├── decision_core/               # 旧版追踪池（只读退休）与尾盘预筛选
+│   ├── optimization_engine/         # 尾盘推荐反馈验证闭环
+│   └── interface_layer/             # 尾盘分析、分钟数据采集与旧版 SwingOrchestrator（应急回滚）
+├── scripts/                         # 运维日报、数据探测、批量回测、回滚演练脚本
+├── tests/
+│   ├── test_architecture/           # AST 依赖规则与反模式 CI 守卫
+│   ├── test_contracts/              # 策略契约、适配器一致性与 SystemClock ISO-8601 时间边界契约
+│   ├── test_application/            # 用例、Regime 服务与平台 CLI 端到端盘中测试
+│   ├── test_strategies/             # 策略行为与边缘过滤测试
+│   ├── test_ledger/                 # 账本 v3 迁移、幂等与 T+1 约束测试
+│   └── test_backtest/               # 回测防泄漏与验证测试
+├── docs/                            # 本地内部文档（.gitignore 不发布：ADR / 运维手册 / 回滚演练）
+├── openspec/
+│   ├── specs/                       # 13 份 OpenSpec 主规范（单一事实源）
+│   └── changes/archive/             # 已归档变更提案与设计文档
+├── SKILL.md                         # OpenClaw Skill 接入与运行说明
+├── pyproject.toml                   # 包元数据与 console_scripts 入口
+└── .env.example                     # 环境变量模板
 ```
 
 ---
 
-## 快速开始
+## 6. 快速开始与常用命令
 
-### 依赖
+### 6.1 环境与配置
 
 ```bash
-# DSS 全部依赖（无外部项目依赖）
-pip install tushare pandas numpy python-dotenv langchain-openai langchain-core
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+cp .env.example .env
 ```
 
-### 配置
-
-`.env` 文件需要同时配置 Tushare 和 LLM：
+核心环境变量（`.env`）：
 
 ```bash
-# 数据源
+# 必填：Tushare 数据源 Token
 TUSHARE_TOKEN=your_tushare_token
 
-# LLM（DSS 独立配置，DSS_* 优先；TRADINGAGENTS_* 兼容可用）
+# 平台模式与模拟账户初始权益（默认 paper：决策参考 + SQLite v3 模拟账本持久化）
+TRADING_MODE=paper
+ACCOUNT_EQUITY=1000000
+
+# 可选：LLM 配置（仅旧链路/专项分析需要）
 DSS_LLM_PROVIDER=deepseek
 DSS_QUICK_THINK_LLM=deepseek-chat
 DEEPSEEK_API_KEY=sk-xxx
 DSS_LLM_BACKEND_URL=https://api.deepseek.com
-
-# 短线交易参数
-SWING_POOL_SIZE=3
-SWING_MAX_HOLD_DAYS=10
 ```
 
-### 使用
+### 6.2 平台日常运维命令
 
 ```bash
-# 短线交易（每日运行）
-python -m dss.swing_cli run
+# 1. 每日运行（14:30 盘中实时合成 / 盘后自动优先读本地仓）
+.venv/bin/python -m dss.platform_cli run
+.venv/bin/python -m dss.swing_cli run                      # 等价默认路由
 
-# 试运行（不修改池）
-python -m dss.swing_cli run --dry-run
+# 2. 试运行（产出报告但不写账本）
+.venv/bin/python -m dss.platform_cli run --dry-run
 
-# 查看追踪池
-python -m dss.swing_cli pool
+# 3. 指定历史交易日回放 / 不联网仅用本地仓
+.venv/bin/python -m dss.platform_cli run --date 20261208 --no-sync --dry-run
 
-# 查看交易历史
-python -m dss.swing_cli history
+# 4. 查看当前持仓、历史绩效、平台健康状态、只读导出旧追踪池
+.venv/bin/python -m dss.platform_cli pool
+.venv/bin/python -m dss.platform_cli history
+.venv/bin/python -m dss.platform_cli status
+.venv/bin/python -m dss.platform_cli export-legacy
 
-# 尾盘分析
-python -m dss.interface_layer.tail_analysis --top 5
+# 5. 手工登记买入 / 卖出（直接写入 SQLite v3 账本）
+.venv/bin/python -m dss.platform_cli buy 000001.SZ --price 12.50 --qty 1000
+.venv/bin/python -m dss.platform_cli sell 000001.SZ --price 13.10
 
-# 分钟数据采集
-python -m dss.interface_layer.minute_collector --session afternoon
+# 6. 生成平台运维日报
+.venv/bin/python scripts/generate_ops_report.py --date 20261208
 
-# 反馈闭环
-python -m dss.optimization_engine.run_feedback_loop --mode verify-optimize
+# 7. 应急回滚至旧版 SwingOrchestrator（不建议日常使用）
+DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 ```
 
----
-
-## 核心功能
-
-### 1. 短线交易 (v10 — LLM 增强)
-
-**策略**: 持仓 ≤10 个交易日（参考值），追踪池 3 只等额买入
+### 6.3 保留辅助子系统
 
 ```bash
-python -m dss.swing_cli run
+# 超短线尾盘分析（14:30 后买入，次日早盘卖出参考）
+.venv/bin/python -m dss.interface_layer.tail_analysis --top 5
+
+# 分钟级数据采集
+.venv/bin/python -m dss.interface_layer.minute_collector --session afternoon
+
+# 尾盘推荐反馈验证与权重优化闭环
+.venv/bin/python -m dss.optimization_engine.run_feedback_loop --mode verify-optimize
 ```
 
-**分析流程**:
+---
 
-```
-1. 市场环境评估      → 上证指数 MA20 + 情绪判断
-2. 追踪池审查        → 5 条量化卖出规则 + 🆕 LLM 二次确认
-3. 全市场预筛选      → ST/涨跌停/价格/流动性过滤 → Top60
-4. 4 维量化评分      → 趋势(30%)+动量(25%)+量能(20%)+风险(15%)+市场(10%)
-5. 🆕 LLM 二次尽调   → Top10 并行 LLM 分析（技术面+新闻+情绪）
-6. 🆕 融合评分排序   → 量化分 × LLM 判定乘数 → Top3
-7. 数据记录          → 含 LLM 分析详情 + 买入价 + 评分明细
-```
+## 7. 测试体系与规范治理
 
-**卖出逻辑** (v11.1 — 每次运行全新 LLM 决策，强制结构化输出):
-
-> 止损/止盈/持仓时长均为**参考值**，非强制触发。最终决策由多 Agent 辩论产生。
-
-1. 风险评估: 计算浮亏/浮盈/均线/大盘 → 生成风险上下文
-2. 多Agent辩论: Bull Researcher（持有理由）∥ Bear Researcher（卖出理由）
-3. 风控裁决: Risk Manager 综合辩论 + 市场 → SELL/HOLD
-4. 参考值: 止损-5%、止盈+10%、持仓10天 — 仅提升风险级别，不自动卖出
-5. 时间成本注入: 持仓超参考上限、曾浮盈现转亏、高点回撤超1/3 → 强卖出信号入辩论上下文
-6. **强制结构化输出** (v11.1): 每个 Agent 声明 `required_fields`，LLM 输出经
-   `response_format=json_object` 强制 JSON → 必需字段缺失即校验失败 → 错误回传模型
-   重试（最多 2 次）→ 仍失败抛 `AgentOutputError` 终止本轮（fail-fast，绝不静默默认）
-
-**四维度 + 市场评分模型**:
-- **趋势 (30%)**: MA排列、价格vsMA20/MA60、趋势斜率、一致性
-- **动量 (25%)**: 多周期收益、加速度、相对强度
-- **量能 (20%)**: 量比、量价配合、资金流
-- **风险 (15%)**: ATR、最大回撤、Beta、跳空风险
-- **市场 (10%)**: 大盘情绪、指数位置
-
-### 2. 超短线尾盘分析
-
-**策略**: 尾盘 14:30 后买入，次日 9:30-10:00 卖出
+### 7.1 分层测试（当前 `353 passed`）
 
 ```bash
-python -m dss.interface_layer.tail_analysis --top 5
+.venv/bin/python -m pytest -q
 ```
 
-**两维度模型**:
-- **技术动量 (60%)**: 当日涨跌幅、价格位置、尾盘趋势、成交量因子、尾盘量价推断
-- **情绪面 (40%)**: 热榜排名、涨跌幅情绪
+- **架构守卫测试（`tests/test_architecture/`）**：AST 校验 `domain`/`application`/`strategies` 依赖边界与零 `if backtest` 分支。
+- **契约测试（`tests/test_contracts/`）**：验证策略 Protocol 契约、多行情/账本适配器等价性，以及 `SystemClock.now_iso()` 带连字符/带时区 ISO 时间戳在所有时间边界消费者中的一致性（当日放行 + 未来行阻断）。
+- **端到端与单元回归（`tests/test_application/`、`test_strategies/`、`test_ledger/`、`test_backtest/`）**：覆盖真实 `PlatformMarketDataAdapter` 盘中合成端到端链路、T+1 约束、同股/相关性/Kill-Switch 组合压力测试、账本 v3 幂等与迁移。
 
-### 3. 分钟数据采集
+### 7.2 规范与架构文档
 
-```bash
-python -m dss.interface_layer.minute_collector --session afternoon
-```
-
-### 4. 反馈优化闭环
-
-```bash
-python -m dss.optimization_engine.run_feedback_loop --mode verify-optimize
-```
-
----
-
-## 数据记录
-
-### 每日快照 (`data/swing/daily/YYYYMMDD_swing.json`)
-
-```json
-{
-  "date": "20260717",
-  "market_env": { "sh_close": 3900, "sentiment": "bearish", ... },
-  "pool_review": {
-    "existing": 2,
-    "sell_decisions": [{ "ts_code": "...", "reason": "STOP_LOSS", "llm_review": {...} }],
-    "hold_checks": [...]
-  },
-  "new_picks": [{ "ts_code": "...", "entry_price": ..., "llm_verdict": "BUY", ... }],
-  "pool_after": ["000001.SZ", "600519.SH", "603986.SH"],
-  "llm_sell_reviews": [...],
-  "llm_buy_analyses": [...]
-}
-```
-
-### 交易历史 (`data/swing/swing_pool.json`)
-
-每条交易记录含：买入价、卖出价、盈亏%、持仓天数、买入评分、规则原因、LLM 审查结果。
-
-### 交易汇总
-
-```python
-from dss.optimization_engine.swing_recorder import SwingRecorder
-recorder = SwingRecorder(config)
-summary = recorder.generate_trade_summary("data/swing/swing_pool.json")
-# => { total_trades, win_rate, avg_pnl_pct, avg_hold_days, sell_reasons, ... }
-```
-
----
-
-## 运行测试
-
-```bash
-pip install pytest
-python -m pytest tests/ -v
-```
-
----
-
-## 项目结构
-
-```
-decision-support-system/
-├── dss/                         # 主包（见架构图）
-├── tests/                       # 单元测试
-├── data/swing/                  # 短线数据
-│   ├── daily/                   # 每日分析快照
-│   └── swing_pool.json          # 追踪池 + 交易历史
-├── .env                         # 环境变量
-├── .env.example                 # 配置模板
-├── pyproject.toml               # 包配置 + CLI 入口
-├── README.md                    # 本文档
-└── SKILL.md                     # 使用说明
-```
-
----
-
-## 开发历程
-
-### v11.1 (2026-08-20) — LLM 交互层重构（强制结构化输出 + fail-fast）
-- **根因修复**: LLM 输出字段名随机漂移（`decision`/`signal`/`最终裁决`/`verdict` 混用），
-  解析层读空后静默默认 HOLD → "LLM 判了 SELL 却被当成继续持有"（历史盈利变亏损的深层主因）
-- **按 CC StructuredOutput 原理改造**: `response_format=json_object` 强制 JSON +
-  每个 Agent 声明 `required_fields` 必需字段校验 + 校验失败错误回传模型重试(2次) +
-  仍失败抛 `AgentOutputError` 终止（fail-fast，宁失败不误判）
-- 兼容层保留: 中英文键别名映射、嵌套 dict 列表文本提取、verdict 归一化兜底
-- 编排层同步: 卖出/买入侧 `AgentOutputError` 直接上抛；网络超时降级结果显式标注
-  "非LLM判定"；选股任一候选校验失败 → RuntimeError 中止本轮
-- 盘中实时数据: `_assess_market` 实时指数优先 + 日线回退 + `[实时/日线]` 标注；
-  持仓审查盘中用实时价；修复 `index_daily` 降序取到 1993 年数据的隐藏 bug
-- 短线策略: Risk Manager 注入持仓时间成本/浮盈回撤/"盈利转亏损是最大禁忌"规则；
-  ATR 评分改倒钟形（2.5-5% 最优，死水股票降分）
-- 实测: 6 个 Agent 11/11 调用通过，000070 卖出审查修复前 0/5 判 SELL → 修复后 4-5/5
-
-### v11.0 (2026-08-16) — 数据层解耦
-- 移除对 TradingAgents 项目的运行期依赖（原委托其 tushare 厂商层）
-- 新增 `data_layer/tushare_vendor.py`: 自包含实现全部 tushare 调用（日线/MA/批量/指数/资金流/热榜/ST/涨跌停/交易日历/股票列表/新闻）
-- 保留 major_news 全局缓存（30 次/小时限流防护，每轮约 9 次调用）
-- LLM 配置改 `DSS_*` 前缀（`TRADINGAGENTS_*` 兼容读取）
-- 接口签名零变化，调用方无感知；multi-agent 设计思想仍参考 TradingAgents
-
-### v10.2 (2026-07-20) — 卖出逻辑重构
-- 固定规则 → 每次运行全新 LLM 多 Agent 分析
-- 止损/止盈/持仓时长从强制触发改为参考值
-- 每只池中股票均经过 Bull vs Bear 辩论 + Risk Manager 裁决
-
-### v10.1 (2026-07-19) — 多 Agent 协作
-- 买入侧: TechnicalAnalyst + NewsSentimentAnalyst → SwingTrader
-- 卖出侧: BullResearcher ∥ BearResearcher → RiskManager
-
-### v10.0 (2026-07-19) — LLM 增强（当时集成 TradingAgents 数据层）
-- 数据层统一: `TushareClient` 委托 TradingAgents 厂商层（v11.0 已解耦）
-- 新增 `llm_analyst/` 模块: LLM 客户端、批量并行尽调、卖出审查
-- Top10 候选股 LLM 二次尽调（技术面+新闻+情绪融合）
-- 卖出信号 LLM 二次确认（可否决量化信号）
-- 统一数据记录: 含 LLM 分析详情 + 交易汇总生成
-
-### v9.0 (2026-07-03) — 架构重构
-- 上帝类分解: `UltraShortTailAnalyzer` (1467行) → 12个独立模块
-- 统一数据访问: 移除重复热榜逻辑、硬编码 Token
-- 依赖注入架构: 所有组件通过构造函数接收依赖
-- 新增 31 个单元测试
-
-### v8.8 (2026-04) — 去噪音精简版
-- 移除资金面维度，收敛为2维度
-- 集成尾盘量价推断信号到技术动量
-
-### v8.7 — 智能交易日回溯
-- 热榜获取支持10日回溯
-
-### v8.6 — 成交量因子 + 大盘乘数
-- 新增成交量因子评分、大盘环境评估
-
-### v8.5 (2026-04-29) — 反馈优化引擎
-- 新增 optimization_engine 层，推荐记录→次日验证→权重优化闭环
-
----
-
-## 架构演进
-
-| 维度 | v9.0 | v10.0 | v11.0 | v11.1 |
-|------|------|-------|-------|-------|
-| 数据访问 | 独立 TushareClient | 委托 TradingAgents 厂商层 | 自包含 tushare_vendor（独立 token） | 同 v11.0 + 盘中实时指数 |
-| 选股决策 | 纯量化 4 维评分 | 量化 + LLM 二次尽调 | 同 v10 | ATR 倒钟形（偏好活跃股） |
-| 卖出决策 | 5 条固定规则 | 量化规则 + LLM 二次确认 | 同 v10 + verdict 归一化 | 强制结构化输出 + fail-fast + 时间成本注入 |
-| LLM 输出 | 无 | 自由 JSON（字段漂移风险） | 别名兼容解析 | json_object 强制 + 字段校验 + 重试 + 抛错 |
-| 数据记录 | 每日快照 | 每日快照 + LLM 决策详情 + 交易汇总 | 同 v10 | 同 v10 |
-| 外部依赖 | 无 | tradingagents 包 | 无（仅 tushare/langchain） | 同 v11.0 |
-
----
-
-**注意**: 本系统仅供学习研究使用，不构成投资建议。投资有风险，决策需谨慎。
+- **OpenSpec 主规范**：[openspec/specs/](openspec/specs/)（共 13 项规范，涵盖 `strategy-platform`、`data-quality`、`market-regime`、`portfolio-allocation`、`risk-management`、`trade-execution`、`backtest-validation` 等，可通过 `openspec validate --all` 校验）。
+- **OpenClaw 接入文档**：[SKILL.md](SKILL.md)。
+- **本地内部文档（`docs/` 已在 `.gitignore` 中排除，仅保留在本地）**：架构决策记录 `docs/adr/0001~0005`、运维手册 `docs/platform-operations.md`、实盘上线检查清单 `docs/live-checklist.md`。

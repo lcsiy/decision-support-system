@@ -70,6 +70,62 @@ class BaseAgent(ABC):
         "reasoning": "详细推理过程",
     }
 
+    # 枚举字段（字段名 → 允许取值）。用于生成输出契约，键名/取值不做自由发挥。
+    field_enums: Dict[str, tuple] = {}
+
+    # 示例输出（含全部必填字段），拼进输出契约，显著降低键名漂移
+    output_example: Optional[Dict[str, Any]] = None
+
+    # 约定为字符串数组的字段（契约里标注类型）
+    _LIST_FIELDS = (
+        "key_findings", "risk_flags", "catalysts", "hold_reasons",
+        "quant_signal_weakness", "key_support_factors", "bearish_signals",
+        "downside_risks", "decisive_factors",
+    )
+
+    def _contract_block(self) -> str:
+        """生成“输出契约”段落，附在 system prompt 末尾。
+
+        三方 agent（bull/bear/risk）此前只写了“输出严格的 JSON 格式”，
+        没写字段名与枚举值，模型于是自拟键名（decision/final_decision/summary）
+        或中文键，导致必需字段校验失败、靠重试硬撑。这里把契约写死。
+        """
+        required = set(self.required_fields)
+        lines = [
+            "## 输出契约（强制）",
+            "只输出一个 JSON 对象：不要 Markdown 代码块、不要 ```json 围栏、不要任何前后说明文字。",
+            "键名必须是下列英文字段名，不得改名、不得用中文键、不得自造同义键。",
+            "",
+            "| 字段 | 类型 | 必填 | 含义 |",
+            "|------|------|------|------|",
+        ]
+        for key, desc in self.output_schema.items():
+            is_list = key in self._LIST_FIELDS or isinstance(desc, list)
+            typ = "字符串数组" if is_list else "字符串"
+            if key == "confidence":
+                typ = "数字"
+            note = desc[0] if isinstance(desc, list) and desc else desc
+            lines.append(f"| `{key}` | {typ} | {'是' if key in required else '否'} | {note} |")
+
+        if self.field_enums:
+            lines.append("")
+            for key, opts in self.field_enums.items():
+                rendered = " / ".join(f'"{o}"' for o in opts)
+                lines.append(f"- `{key}` 只能取 {rendered} 之一（大小写必须严格一致）。")
+        if "confidence" in required:
+            lines.append("- `confidence` 是 0.0–1.0 的小数，不要写成百分比字符串。")
+        if self.output_example:
+            lines.append("")
+            lines.append("示例输出（结构与键名照此，内容自行分析）：")
+            lines.append(json.dumps(self.output_example, ensure_ascii=False))
+
+        lines.append("")
+        lines.append(
+            "缺任一必填字段、键名不符合上表，输出即视为无效。"
+            "最后再自检一遍：verdict / confidence / reasoning 三个键必须存在且非空。"
+        )
+        return "\n".join(lines)
+
     # 工具集（子类可覆盖）
     tools: Dict[str, Callable] = {}
 
@@ -182,6 +238,11 @@ class BaseAgent(ABC):
                 raw, parsed, parse_err = self._invoke_json_mode(system, user)
                 if parse_err is not None:
                     raise ValueError(f"JSON 解析/校验失败: {parse_err}")
+
+                # 兼容映射先跑一遍：LLM 漂移键（decision/final_decision/summary/中文键）
+                # 先归一到约定键名，再做必需字段校验——否则校验会在归一化之前就把
+                # 一个"内容齐全但键名不同"的输出判死，白白耗掉重试。
+                raw = self._normalize_raw(raw)
 
                 # 必需字段校验（fail-fast：拿不到必需字段就报错，不静默给默认值）
                 missing = [f for f in self.required_fields

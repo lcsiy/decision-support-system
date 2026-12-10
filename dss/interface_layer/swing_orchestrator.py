@@ -18,6 +18,7 @@ from typing import List, Dict, Any, Optional
 import pandas as pd
 
 from dss.config import Config
+from dss.controls.trading_guard import TradingGuard
 from dss.data_layer.tushare_client import TushareClient
 from dss.analysis_engine.swing_trend import SwingTrendAnalyzer
 from dss.analysis_engine.swing_momentum import SwingMomentumAnalyzer
@@ -25,9 +26,29 @@ from dss.analysis_engine.swing_volume import SwingVolumeAnalyzer
 from dss.analysis_engine.swing_risk import SwingRiskAnalyzer
 from dss.analysis_engine.swing_composite import SwingCompositeScorer
 from dss.analysis_engine.swing_types import CompositeResult
+from dss.analysis_engine.cross_section import (
+    normalize_scores,
+    rank_candidates,
+    select_buy_candidates,
+)
+from dss.analysis_engine.market_regime import (
+    MarketRegimeClassifier,
+    RegimeInputs,
+    breadth_from_quotes,
+    new_position_gate,
+)
+from dss.data_layer.trading_calendar import load_calendar
+from dss.data_layer.session_guard import is_trading_session
+from dss.risk_management import (
+    PositionSizer,
+    PositionSnapshot,
+    RiskStateMachine,
+    SizeRequest,
+    SizingConfig,
+    finalize_sell_decision,
+)
 from dss.decision_core.swing_screener import SwingScreener
 from dss.decision_core.swing_pool import SwingPool, SwingSellSignal, PoolEntry, SellDecision
-from dss.decision_core.swing_plan import SwingTradePlan
 from dss.optimization_engine.swing_recorder import SwingRecorder
 from dss.interface_layer.swing_report import SwingReportFormatter
 from dss.llm_analyst.buy_side import analyze_batch_buy
@@ -54,7 +75,6 @@ class SwingOrchestrator:
         composite_scorer: SwingCompositeScorer,
         pool: SwingPool,
         sell_signal: SwingSellSignal,
-        trade_plan: SwingTradePlan,
         recorder: SwingRecorder,
         formatter: SwingReportFormatter,
     ):
@@ -68,9 +88,9 @@ class SwingOrchestrator:
         self.composite_scorer = composite_scorer
         self.pool = pool
         self.sell_signal = sell_signal
-        self.trade_plan = trade_plan
         self.recorder = recorder
         self.formatter = formatter
+        self.risk_state = RiskStateMachine()
 
     def run_daily(self, trade_date: str = None, dry_run: bool = False) -> Dict[str, Any]:
         """
@@ -94,6 +114,26 @@ class SwingOrchestrator:
         if trade_date is None:
             trade_date = datetime.now().strftime('%Y%m%d')
 
+        # 安全闸门：默认 TRADING_MODE=off，只出报告，不写池/不下单。
+        try:
+            guard = TradingGuard()
+        except ValueError as exc:
+            print(f"⚠️ 交易模式配置错误，按 off 处理: {exc}")
+            guard = TradingGuard(mode="off")
+        if not dry_run and not guard.allow_orders():
+            print(
+                f"🔒 交易模式={guard.mode} / kill_switch={guard.kill_switch_active()} "
+                f"→ 强制 dry-run（只出报告，不写池、不下单）"
+            )
+            dry_run = True
+
+        # 真实/模拟模式只允许在交易时段运行；周末/盘后一律 dry-run
+        if guard.mode in ("paper", "live") and trade_date == datetime.now().strftime("%Y%m%d"):
+            ok, reason = is_trading_session(datetime.now())
+            if not ok:
+                print(f"🔒 非交易时段（{reason}）→ 强制 dry-run")
+                dry_run = True
+
         print(f"\n{'=' * 60}")
         print(f"  短线交易决策分析 — {trade_date}")
         print(f"{'=' * 60}")
@@ -110,14 +150,22 @@ class SwingOrchestrator:
 
         # 3. 选股补仓（v10.2: 只有 LLM 判定 BUY 的才入池）
         slots = self.pool.get_available_slots()
+        active_count = len(self.pool.get_active_pool())
+        regime_max_positions = int(market_env.get('regime_max_positions', 3) or 3)
+        slots = min(slots, max(0, regime_max_positions - active_count))
         new_picks = []
-        if slots > 0:
+        self._last_funnel = {"skipped": "pool_full"} if slots <= 0 else {}
+        if slots > 0 and not market_env.get('allow_new_positions', False):
+            reasons = market_env.get('gate_reasons', [])
+            print(f"🚫 市场闸门禁止新开仓: {reasons}")
+            self._last_funnel = {"skipped": "market_gate", "reasons": reasons}
+        elif slots > 0:
             print(f"\n🔍 需要补仓 {slots} 只...")
             new_picks = self._find_new_picks(slots, trade_date, market_env)
             if not new_picks:
                 print(f"   (无 BUY 判定候选，{slots} 个空位暂不填补)")
         else:
-            print("✅ 追踪池已满，跳过选股")
+            print("✅ 追踪池已满/达到 regime 持仓上限，跳过选股")
 
         # 4. 更新池状态（非 dry-run）— 只入 BUY 判定的股票
         if not dry_run:
@@ -155,6 +203,7 @@ class SwingOrchestrator:
                 pool_after=pool_after,
                 llm_sell_reviews=llm_sell_reviews or None,
                 llm_buy_analyses=llm_buy_analyses or None,
+                funnel=getattr(self, "_last_funnel", None),
             )
 
         # 6. 汇总结果
@@ -167,6 +216,7 @@ class SwingOrchestrator:
             'pool_after': pool_after,
             'stats': stats,
             'dry_run': dry_run,
+            'trading_guard': guard.snapshot(),
         }
 
         # 输出报告
@@ -252,18 +302,56 @@ class SwingOrchestrator:
         try:
             idx_df = self.tushare.index_daily(
                 ts_code='000001.SH',
-                start_date=self.tushare.days_ago_str(60),
+                start_date=self.tushare.days_ago_str(180),
                 end_date=self.tushare.today_str(),
             )
             if idx_df is None or idx_df.empty:
                 return None
             idx_df = idx_df.sort_values('trade_date')
-            ma20 = float(idx_df['close'].rolling(20).mean().iloc[-1])
-            if pd.isna(ma20):
-                ma20 = sh_close
+            close_series = pd.to_numeric(idx_df['close'], errors='coerce')
+            ma20_series = close_series.rolling(20).mean()
+            ma60_series = close_series.rolling(60).mean()
+            ma20_raw = float(ma20_series.iloc[-1]) if len(ma20_series) else float('nan')
+            ma60_raw = float(ma60_series.iloc[-1]) if len(ma60_series) else float('nan')
+            ma20 = ma20_raw if pd.notna(ma20_raw) else sh_close
 
             price_vs_ma = (sh_close - ma20) / ma20 * 100
             market_score = 50 + min(price_vs_ma * 5, 50)
+
+            # regime 输入：MA20 斜率、日波动率、全市场宽度（T-1）
+            slope = float('nan')
+            if len(ma20_series) >= 6 and pd.notna(ma20_series.iloc[-6]) and ma20_series.iloc[-6] > 0:
+                slope = (ma20_series.iloc[-1] / ma20_series.iloc[-6] - 1) * 100
+            if 'pct_chg' in idx_df.columns:
+                vol_series = pd.to_numeric(idx_df['pct_chg'], errors='coerce')
+            else:
+                vol_series = close_series.pct_change() * 100
+            volatility = float(vol_series.tail(20).std()) if len(vol_series.dropna()) >= 10 else float('nan')
+
+            # 宽度必须用当日实时全市场报价；非实时/抓取失败一律 fail-closed，不回退 T-1
+            if data_source == 'realtime' and self._is_trading_hours():
+                breadth_info = self._realtime_breadth(used_date)
+            else:
+                breadth_info = {
+                    "up_ratio": None,
+                    "coverage": 0,
+                    "source": f"unavailable_{data_source}",
+                    "error": "非实时路径不使用宽度",
+                }
+            breadth = breadth_info.get("up_ratio")
+            breadth_date = used_date if breadth is not None else ""
+
+            regime_result = MarketRegimeClassifier().classify(RegimeInputs(
+                index_close=sh_close,
+                ma20=ma20_raw,
+                ma60=ma60_raw,
+                ma20_slope_pct=slope,
+                breadth_up_ratio=breadth,
+                volatility_pct=volatility,
+                index_change_pct=sh_change,
+                as_of=used_date,
+                data_source=data_source,
+            ))
 
             if price_vs_ma > 3:
                 base_sentiment = 'bullish'
@@ -287,9 +375,13 @@ class SwingOrchestrator:
                     sentiment = 'slightly_bearish' if base_sentiment == 'bearish' else 'neutral'
                 adjusted_score = min(100, market_score + turnaround['score_boost'])
 
+            gate_ok, gate_reasons = new_position_gate(
+                regime_result, adjusted_score, self.config.MARKET_MIN_SCORE,
+            )
             return {
                 'sh_close': sh_close,
                 'sh_ma20': round(ma20, 2),
+                'sh_ma60': round(ma60_raw, 2) if pd.notna(ma60_raw) else None,
                 'sh_change_pct': round(sh_change, 2),
                 'sentiment': sentiment,
                 'market_score': round(adjusted_score, 1),
@@ -298,10 +390,75 @@ class SwingOrchestrator:
                 'data_source': data_source,
                 'is_intraday': data_source == 'realtime',
                 'used_trade_date': used_date,
+                'regime': regime_result.regime,
+                'regime_allow_new': regime_result.allow_new,
+                'regime_max_gross_exposure': regime_result.max_gross_exposure,
+                'regime_max_positions': regime_result.max_positions,
+                'regime_stop_tightening': regime_result.stop_tightening,
+                'regime_reasons': regime_result.reasons,
+                'regime_data_complete': regime_result.data_complete,
+                'breadth_up_ratio': breadth,
+                'breadth_date': breadth_date,
+                'breadth_source': breadth_info.get("source"),
+                'breadth_coverage': breadth_info.get("coverage"),
+                'breadth_error': breadth_info.get("error"),
+                'excluded_boards': self.config.EXCLUDE_MARKETS,
+                'volatility_pct': round(volatility, 3) if pd.notna(volatility) else None,
+                'ma20_slope_pct': round(slope, 3) if pd.notna(slope) else None,
+                'allow_new_positions': bool(gate_ok),
+                'gate_reasons': gate_reasons,
             }
         except Exception as e:
             print(f"⚠️ 市场评分计算失败: {e}")
             return None
+
+    def _get_realtime_quotes(self, trade_date: str) -> Dict[str, Dict]:
+        """全市场实时报价（按交易日缓存，供宽度与 screener 复用）。"""
+        cache = getattr(self, '_realtime_quote_cache', None)
+        if cache is None:
+            cache = {}
+            self._realtime_quote_cache = cache
+        if trade_date in cache:
+            return cache[trade_date]
+
+        def _empty() -> Dict[str, Dict]:
+            cache[trade_date] = {}
+            return cache[trade_date]
+
+        try:
+            basic = self.tushare.stock_basic()
+            if basic is None or basic.empty:
+                return _empty()
+            codes = [
+                str(code) for code in basic['ts_code'].tolist()
+                if str(code).endswith(('.SH', '.SZ'))
+            ]
+            if not codes:
+                return _empty()
+            quotes = self.tushare.batch_fetch_realtime(codes) or {}
+            cache[trade_date] = quotes
+            return quotes
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ 全市场实时行情获取失败: {e}")
+            return _empty()
+
+    def _realtime_breadth(self, trade_date: str) -> Dict:
+        """当日实时宽度；覆盖不足/失败返回 up_ratio=None（fail-closed）。"""
+        cache = getattr(self, '_breadth_realtime_cache', None)
+        if cache is None:
+            cache = {}
+            self._breadth_realtime_cache = cache
+        if trade_date in cache:
+            return cache[trade_date]
+
+        quotes = self._get_realtime_quotes(trade_date)
+        info = breadth_from_quotes(quotes, min_coverage=1000)
+        cache[trade_date] = info
+        print(
+            f"   📈 当日实时宽度: {info.get('up_ratio')} "
+            f"(覆盖 {info.get('coverage')}, source={info.get('source')})"
+        )
+        return info
 
     @staticmethod
     def _detect_turnaround(idx_df, close_values, today_change, price_vs_ma):
@@ -390,6 +547,11 @@ class SwingOrchestrator:
             return {'existing': 0, 'sell_decisions': [], 'hold_checks': []}
 
         print(f"\n📋 审查追踪池 ({len(active)} 只持仓)...")
+        calendar = None
+        try:
+            calendar = load_calendar(self.tushare.days_ago_str(40), trade_date)
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ 交易日历不可用，时间止损降级: {e}")
 
         for entry in active:
             print(f"\n  🔍 {entry.ts_code} {entry.name} (买入价:{entry.buy_price}, 持有{entry.hold_days}天)")
@@ -419,6 +581,66 @@ class SwingOrchestrator:
                         price_src = "实时"
             pnl = (close - entry.buy_price) / entry.buy_price * 100
             print(f"    当前价: {close:.2f} [{price_src}]  盈亏: {pnl:+.2f}%")
+
+            # 规则风控优先：硬止损/时间止损/移动止盈，LLM 不得否决
+            pre_close = 0.0
+            if 'pre_close' in df.columns:
+                try:
+                    pre_close = float(df['pre_close'].iloc[-1])
+                except (TypeError, ValueError):
+                    pre_close = 0.0
+            position = PositionSnapshot(
+                ts_code=entry.ts_code,
+                entry_date=entry.buy_date,
+                entry_price=entry.buy_price,
+                current_price=close,
+                trade_date=trade_date,
+                position_id=getattr(entry, 'position_id', '') or entry.ts_code,
+                stop_price=entry.stop_loss_price or entry.buy_price * 0.95,
+                highest_price=entry.highest_since_buy,
+                limit_down_price=round(pre_close * 0.9, 2) if pre_close > 0 else None,
+                suspended=False,
+            )
+            rule_decision = self.risk_state.evaluate(position, calendar)
+            print(
+                f"    规则风控: {rule_decision.action}/{rule_decision.reason} "
+                f"持有{rule_decision.metrics.get('hold_days_trading')}个交易日"
+            )
+
+            if rule_decision.action == "SELL":
+                sell_decisions.append({
+                    'ts_code': entry.ts_code,
+                    'name': entry.name,
+                    'reason': f'RULE_{rule_decision.reason}',
+                    'detail': f'规则风控={rule_decision.reason}; {rule_decision.notes}',
+                    'exit_price': close,
+                    'llm_review': {
+                        'confirm_sell': True,
+                        'debate_winner': 'RULE',
+                        'decisive_factors': [rule_decision.reason, rule_decision.notes],
+                        'adjusted_confidence': 100.0,
+                        'rule_metrics': rule_decision.metrics,
+                        'skipped_llm': True,
+                    },
+                    'rule_decision': rule_decision.to_dict(),
+                    'pnl_pct': round(pnl, 2),
+                    'hold_days': rule_decision.metrics.get('hold_days_trading', 0),
+                    'deferred': rule_decision.deferred,
+                })
+                if not dry_run:
+                    if rule_decision.executable:
+                        self.pool.execute_sell(
+                            ts_code=entry.ts_code,
+                            exit_price=close,
+                            reason=f'RULE_{rule_decision.reason}',
+                            trade_date=trade_date,
+                            confidence=100.0,
+                            hold_days=rule_decision.metrics.get('hold_days_trading', 0),
+                        )
+                    else:
+                        print(f"    ⚠️ 规则卖出未成交（{rule_decision.notes}），保留持仓待次日处理")
+                print(f"    ✅ 决策: 规则卖出 ({rule_decision.reason})")
+                continue
 
             # 风险评估（仅作参考上下文，不做决策）
             risk_ctx = self.sell_signal.assess(entry, df, market_env)
@@ -455,10 +677,12 @@ class SwingOrchestrator:
                     name=entry.name,
                     buy_price=entry.buy_price,
                     current_price=close,
-                    hold_days=entry.hold_days,
+                    hold_days=rule_decision.metrics.get('hold_days_trading', entry.hold_days),
                     sell_reason="FRESH_ANALYSIS",  # 不再是固定的触发规则
                     sell_detail=(
                         f"盈亏: {pnl:+.2f}% | "
+                        f"规则风控: {rule_decision.action}/{rule_decision.reason} | "
+                        f"持仓交易日: {rule_decision.metrics.get('hold_days_trading')} | "
                         f"风险级别: {risk_ctx['risk_level']} | "
                         f"均线: {risk_ctx['ma_status']} | "
                         f"价格vs均线: {risk_ctx['price_vs_ma']} | "
@@ -474,9 +698,19 @@ class SwingOrchestrator:
                     highest_price=highest,
                 )
             except Exception as e:
-                llm_review = {"confirm_sell": False, "override_reason": f"分析异常: {e}"}
+                llm_review = {
+                    "confirm_sell": False,
+                    "override_reason": f"分析异常: {e}",
+                    "llm_error": str(e),
+                }
 
-            if llm_review.get("confirm_sell", False):
+            final_decision = finalize_sell_decision(
+                rule_decision,
+                llm_verdict="SELL" if llm_review.get("confirm_sell", False) else "HOLD",
+                llm_error=llm_review.get("llm_error"),
+            )
+
+            if final_decision.action == "SELL":
                 # LLM 确认卖出
                 reason = llm_review.get("debate_winner", "LLM")
                 sell_decisions.append({
@@ -486,8 +720,10 @@ class SwingOrchestrator:
                     'detail': f'辩论胜方={reason}, 因素={llm_review.get("decisive_factors", [])}',
                     'exit_price': close,
                     'llm_review': llm_review,
+                    'rule_decision': rule_decision.to_dict(),
+                    'source': final_decision.source,
                     'pnl_pct': round(pnl, 2),
-                    'hold_days': entry.hold_days,
+                    'hold_days': rule_decision.metrics.get('hold_days_trading', entry.hold_days),
                 })
                 if not dry_run:
                     self.pool.execute_sell(
@@ -496,6 +732,7 @@ class SwingOrchestrator:
                         reason=f'LLM_{reason}',
                         trade_date=trade_date,
                         confidence=llm_review.get("adjusted_confidence", 80.0),
+                        hold_days=rule_decision.metrics.get('hold_days_trading', entry.hold_days),
                     )
                 print(f"    ✅ 决策: 卖出 ({reason})")
             else:
@@ -505,6 +742,8 @@ class SwingOrchestrator:
                     'close': close,
                     'pnl_pct': round(pnl, 2),
                     'risk_level': risk_ctx['risk_level'],
+                    'rule_reason': rule_decision.reason,
+                    'rule_metrics': rule_decision.metrics,
                     'llm_review': llm_review,
                 })
                 if not dry_run:
@@ -513,6 +752,7 @@ class SwingOrchestrator:
                         date=trade_date,
                         close=close,
                         pct_chg=float(df.get('pct_chg', pd.Series([0])).iloc[-1]) if 'pct_chg' in df.columns else 0,
+                        hold_days=rule_decision.metrics.get('hold_days_trading'),
                         sell_check={
                             'decision': 'HOLD',
                             'risk_level': risk_ctx['risk_level'],
@@ -529,9 +769,19 @@ class SwingOrchestrator:
 
     def _find_new_picks(self, slots: int, trade_date: str, market_env: dict = None) -> List[Dict[str, Any]]:
         """选股补仓"""
+        self._last_llm_analyzed = []
         # 预筛选
-        candidates = self.screener.screen(trade_date=trade_date, limit=100)
+        candidates = self.screener.screen(
+            trade_date=trade_date,
+            limit=100,
+            realtime_override=self._get_realtime_quotes(trade_date),
+        )
+        self._last_funnel = dict(getattr(self.screener, "last_funnel", None) or {})
         if not candidates:
+            self._last_funnel.setdefault(
+                "empty_reason",
+                "data_failure" if not self._last_funnel.get("data_ok") else "no_qualified",
+            )
             return []
 
         # 获取指数数据（用于相对强度计算）
@@ -550,11 +800,26 @@ class SwingOrchestrator:
         print(f"分析 {len(candidates)} 只候选股...")
         analyzed = self._analyze_candidates(candidates, idx_df, trade_date)
 
-        # 按综合评分排序
-        analyzed.sort(key=lambda x: x.get('composite_score', 0), reverse=True)
+        # 横截面标准化：排序只依赖因子值与候选集合，不依赖接口顺序/LLM
+        weights = {
+            'trend': self.config.SWING_W_TREND,
+            'momentum': self.config.SWING_W_MOMENTUM,
+            'volume': self.config.SWING_W_VOLUME,
+            'risk': self.config.SWING_W_RISK,
+            'market_env': self.config.SWING_W_MARKET,
+        }
+        analyzed = normalize_scores(analyzed, weights)
+        analyzed = rank_candidates(analyzed)
+        self._last_funnel["analyzed"] = len(analyzed)
+        if not analyzed:
+            self._last_funnel["empty_reason"] = "analysis_empty"
+            return []
 
-        # v10.1: Top10 进行多 Agent 协作尽调
-        top_n_for_llm = min(len(analyzed), 10)
+        # v10.1: Top10 进行多 Agent 协作尽调；LLM 方向权限默认关闭
+        llm_enabled = bool(getattr(self.config, "LLM_DIRECTION_ENABLED", False))
+        top_n_for_llm = min(len(analyzed), 10) if llm_enabled else 0
+        self._last_funnel["llm_enabled"] = llm_enabled
+        self._last_funnel["llm_analyzed"] = top_n_for_llm
         if top_n_for_llm >= 3:
             print(f"\n🤖 多Agent协作尽调 top{top_n_for_llm} 候选股...")
             candidates_for_llm = []
@@ -589,6 +854,7 @@ class SwingOrchestrator:
                 v = r.get('trader', {}).get('verdict', '?')
                 verdicts[v] = verdicts.get(v, 0) + 1
             print(f"   LLM 判定分布: {verdicts}")
+            self._last_funnel["llm_verdicts"] = verdicts
 
             # fail-fast: 任一候选 LLM 输出校验失败 → 中止本轮选股并报错。
             # 宁可运行失败，也不让"分析失败"混入 BUY 判定（静默有误）。
@@ -610,16 +876,20 @@ class SwingOrchestrator:
                 c['llm_consensus'] = trader.get('consensus', '')
                 c['llm_combined_score'] = lr.get('combined_score', c.get('composite_score', 0))
                 c['llm_full_result'] = lr  # 保存完整的多Agent分析结果
-                if trader.get('verdict') == 'BUY':
-                    c['composite_score'] = lr.get('combined_score', c.get('composite_score', 0))
+                # LLM 只做标注，不再改变量化分/排序（见 2.6）
+                c['llm_combined_score'] = lr.get('combined_score', c.get('llm_combined_score'))
 
-            # Re-sort after LLM boost
-            analyzed.sort(key=lambda x: x.get('composite_score', 0), reverse=True)
+            # 保持横截面排序；LLM 不参与排名
+            analyzed = rank_candidates(analyzed)
 
-        # v10.2: 只选 LLM 判定 BUY 的股票入池（HOLD/SKIP 不入）
-        buy_candidates = [c for c in analyzed if c.get('llm_verdict') == 'BUY']
+        # LLM 开启时只认 BUY；关闭时按横截面分选股（规则优先）
+        buy_candidates = select_buy_candidates(
+            analyzed, llm_enabled, getattr(self.config, "MIN_BUY_SCORE", 60.0),
+        )
+        self._last_funnel["buy_candidates"] = len(buy_candidates)
         if not buy_candidates:
-            print(f"\n⚠️ 无候选股通过 LLM 多Agent 买入判定，本轮不新增持仓")
+            print(f"\n⚠️ 无候选股通过买入判定（llm_enabled={llm_enabled}），本轮不新增持仓")
+            self._last_funnel["empty_reason"] = "no_buy_candidates"
             return []
 
         # 缓存所有 LLM 分析过的候选股（含非 BUY），供记录
@@ -628,15 +898,40 @@ class SwingOrchestrator:
         ]
 
         top = buy_candidates[:slots]
+        self._last_funnel["selected"] = len(top)
         print(f"\n   LLM 判定: {len(buy_candidates)} 只 BUY, 选取前 {len(top)} 只")
 
-        # 生成入场计划
+        # 生成入场计划 + 风险预算定仓
+        regime_gross = float((market_env or {}).get('regime_max_gross_exposure', 0.50) or 0.50)
+        sizer = PositionSizer(SizingConfig(
+            risk_per_trade_pct=self.config.RISK_PER_TRADE_PCT,
+            max_position_pct=self.config.MAX_POSITION_PCT / 100.0,
+            max_sector_pct=self.config.MAX_SECTOR_PCT,
+            max_gross_exposure=regime_gross,
+        ))
+        sized = []
         for i, pick in enumerate(top):
             pick['rank'] = i + 1
             pick['stop_loss'] = round(pick['entry_price'] * self.config.SWING_STOP_LOSS_PCT, 2)
             pick['take_profit'] = round(pick['entry_price'] * self.config.SWING_TAKE_PROFIT_PCT, 2)
+            size = sizer.size(SizeRequest(
+                equity=self.config.ACCOUNT_EQUITY,
+                entry_price=pick['entry_price'],
+                stop_price=pick['stop_loss'],
+            ))
+            pick['position_size'] = size.to_dict()
+            pick['position_pct'] = (
+                round(size.notional / self.config.ACCOUNT_EQUITY * 100, 2)
+                if self.config.ACCOUNT_EQUITY > 0 else 0.0
+            )
+            if not size.approved:
+                print(f"   ⚠️ {pick['ts_code']} 仓位被拒绝: {size.reasons}")
+                continue
+            sized.append(pick)
 
-        return top
+        self._last_funnel['size_rejected'] = len(top) - len(sized)
+        self._last_funnel['selected'] = len(sized)
+        return sized
 
     def _analyze_candidates(
         self, candidates, idx_df, trade_date: str
@@ -701,6 +996,7 @@ class SwingOrchestrator:
                 'ts_code': ts_code,
                 'name': candidate.name,
                 'entry_price': candidate.current_price,
+                'ohlcv_df': df,
                 'composite_score': composite.overall_score,
                 'trend': composite.trend_score,
                 'momentum': composite.momentum_score,
