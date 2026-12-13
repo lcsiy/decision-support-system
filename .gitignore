@@ -11,6 +11,7 @@ build/
 .env
 .env.*
 !.env.example
+.aws/
 .venv/
 venv/
 
@@ -43,8 +44,16 @@ backups/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+.collector.lock
 *.log
 
 # Internal design docs (not published)

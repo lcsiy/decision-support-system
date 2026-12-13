@@ -42,6 +42,9 @@ class TradingKernel:
         blocked_by_data: bool = False,
         regime_decision: Optional[Any] = None,
         sectors: Optional[Dict[str, str]] = None,
+        portfolio_state: Optional[dict] = None,
+        correlation_provider=None,
+        pause_reason: str = "",
     ) -> Dict[str, Any]:
         """一次日频运行：快照 → 信号 → 组合/风控 → 订单服务。"""
         date = trade_date or self.clock.today()
@@ -59,6 +62,7 @@ class TradingKernel:
             "cash": self._cash(self.ledger, equity),
             "sectors": dict(sectors or {}),
         }
+        portfolio.update(portfolio_state or {})
         signals: List[Signal] = []
         failures: List[Dict[str, str]] = []
         for strategy in self.registry.enabled():
@@ -75,14 +79,17 @@ class TradingKernel:
         if self.allocator is not None:
             from dss.application.use_cases import SignalBatch
 
+            if correlation_provider:
+                codes = {p.ts_code for p in portfolio["positions"]} | {s.ts_code for s in signals}
+                portfolio["correlations"] = correlation_provider(date, sorted(codes))
             batch = SignalBatch(
                 trade_date=date, snapshot=snapshot, signals=signals, failures=failures,
             )
             regime_blocked = bool(regime_decision is not None and not regime_decision.allow_new)
             allocation = self.allocator.run(
                 batch, portfolio,
-                allow_new_risk=not blocked_by_data and not regime_blocked,
-                block_reason="blocked_by_data" if blocked_by_data else "blocked_by_regime",
+                allow_new_risk=not blocked_by_data and not regime_blocked and not pause_reason,
+                block_reason=pause_reason or ("blocked_by_data" if blocked_by_data else "blocked_by_regime"),
                 size_multiplier=float(getattr(regime_decision, "size_multiplier", 1.0)) if regime_decision else 1.0,
                 exposure_cap=getattr(regime_decision, "exposure_cap", None) if regime_decision else None,
             )

@@ -11,6 +11,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from dss.config import Config
+from dss.performance.metrics import ledger_trades
+from dss.risk_management.account_guard import AccountKillSwitch, AccountState
 from dss.data_layer.data_status import DataUnavailable
 from dss.domain.models import Position, PositionStatus, Trade
 from dss.ledger.db import connect
@@ -29,6 +31,20 @@ class SqliteLedgerAdapter:
         self.initial_equity = initial_equity
         self.conn = connect(self.db_path)
         apply_schema(self.conn)
+        self._in_cycle = False
+
+    def begin_cycle(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        self._in_cycle = True
+        row = self.conn.execute(
+            "SELECT equity-realized_pnl-unrealized_pnl FROM equity_snapshots ORDER BY snapshot_date LIMIT 1"
+        ).fetchone()
+        if row and row[0] is not None and abs(row[0] - self.initial_equity) > .02:
+            raise ValueError("初始本金与原账本不一致，请核对本金配置与历史净值")
+
+    def finish_cycle(self):
+        self.conn.commit()
+        self._in_cycle = False
 
     def close(self) -> None:
         self.conn.close()
@@ -57,7 +73,7 @@ class SqliteLedgerAdapter:
             if not row:
                 open_position(
                     self.conn, trade.ts_code, trade.trade_date, trade.price, trade.qty,
-                    stop_price=stop_price,
+                    stop_price=stop_price, commit=False,
                     target_price=target_price,
                     position_id=trade.position_id,
                     strategy_id=trade.strategy_id,
@@ -67,7 +83,7 @@ class SqliteLedgerAdapter:
         else:
             close_position(
                 self.conn, trade.position_id, trade.trade_date, trade.price,
-                hold_days_trading=hold_days_trading,
+                hold_days_trading=hold_days_trading, commit=False,
             )
 
         create_order(
@@ -93,12 +109,12 @@ class SqliteLedgerAdapter:
             slippage=trade.slippage,
             source="platform",
             fill_time=trade.trade_date,
-            client_fill_id=trade.trade_id,
+            client_fill_id=trade.trade_id, commit=not self._in_cycle,
         )
 
     def positions(self) -> List[Position]:
         rows = self.conn.execute(
-            "SELECT * FROM positions WHERE status = 'open' ORDER BY entry_date, position_id"
+            "SELECT * FROM positions WHERE status = 'open' AND legacy=0 AND strategy_id!='swing-legacy' ORDER BY entry_date, position_id"
         ).fetchall()
         result: List[Position] = []
         for row in rows:
@@ -166,7 +182,8 @@ class SqliteLedgerAdapter:
             """,
             (float(close_price), int(hold_days_trading), now, position_id),
         )
-        self.conn.commit()
+        if not self._in_cycle:
+            self.conn.commit()
 
     def record_decision(
         self,
@@ -204,7 +221,8 @@ class SqliteLedgerAdapter:
                 now,
             ),
         )
-        self.conn.commit()
+        if not self._in_cycle:
+            self.conn.commit()
 
     def record_equity_snapshot(
         self,
@@ -241,62 +259,110 @@ class SqliteLedgerAdapter:
                 now,
             ),
         )
-        self.conn.commit()
+        if not self._in_cycle:
+            self.conn.commit()
+
+    def buy_cost(self, position_id):
+        return self.conn.execute(
+            "SELECT COALESCE(SUM(fees+slippage),0) FROM fills WHERE side='buy' AND position_id=?",
+            (position_id,),
+        ).fetchone()[0]
 
     def realized_pnl(self, include_legacy: bool = False) -> float:
-        where = "status = 'closed'"
-        if not include_legacy:
-            where += " AND strategy_id != 'swing-legacy'"
-        rows = self.conn.execute(
-            f"SELECT entry_price, exit_price, quantity FROM positions WHERE {where}"
-        ).fetchall()
-        total = 0.0
-        for row in rows:
-            entry = float(row["entry_price"] or 0)
-            exit_px = float(row["exit_price"] or 0)
-            qty = int(row["quantity"] or 0)
-            if entry > 0 and exit_px > 0 and qty > 0:
-                total += (exit_px - entry) * qty
-        fee_where = "" if include_legacy else "WHERE strategy_id != 'swing-legacy'"
-        fee_row = self.conn.execute(
-            f"SELECT COALESCE(SUM(fees + slippage), 0) AS total_cost FROM fills {fee_where}"
-        ).fetchone()
-        cost = float(fee_row["total_cost"] or 0) if fee_row else 0.0
-        return round(total - cost, 2)
+        return round(sum(t['net_pnl'] for t in ledger_trades(self.conn, include_legacy)), 2)
 
-    def closed_positions(self, limit: int = 50, include_legacy: bool = True) -> List[Dict[str, Any]]:
-        where = "status = 'closed'"
-        if not include_legacy:
-            where += " AND strategy_id != 'swing-legacy'"
-        rows = self.conn.execute(
-            f"""
-            SELECT position_id, ts_code, strategy_id, sleeve_id,
-                   entry_date, exit_date, entry_price, exit_price,
-                   quantity, hold_days_trading, rule_version
-              FROM positions
-             WHERE {where}
-             ORDER BY exit_date DESC, position_id DESC
-             LIMIT ?
-            """,
-            (int(limit),),
-        ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for row in rows:
-            entry = float(row["entry_price"] or 0)
-            exit_px = float(row["exit_price"] or 0)
-            pnl_pct = round((exit_px - entry) / entry * 100.0, 2) if entry > 0 and exit_px > 0 else 0.0
-            out.append({
-                "position_id": row["position_id"],
-                "ts_code": row["ts_code"],
-                "strategy_id": row["strategy_id"],
-                "sleeve_id": row["sleeve_id"],
-                "entry_date": row["entry_date"],
-                "exit_date": row["exit_date"],
-                "entry_price": entry,
-                "exit_price": exit_px,
-                "quantity": int(row["quantity"] or 0),
-                "hold_days_trading": int(row["hold_days_trading"] or 0),
-                "pnl_pct": pnl_pct,
-                "rule_version": row["rule_version"] or "",
-            })
-        return out
+    def closed_positions(self, limit: int = 50, include_legacy: bool = False) -> List[Dict[str, Any]]:
+        rows = ledger_trades(self.conn, include_legacy)
+        if include_legacy and self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_positions'"
+        ).fetchone():
+            rows.extend(dict(t, archived=True) for t in ledger_trades(self.conn, True, archived=True))
+            rows.sort(key=lambda t: t["exit_date"] or "")
+        return rows[::-1][:limit]
+
+    def latest_mark(self, position):
+        row = self.conn.execute(
+            "SELECT mark FROM daily_marks WHERE position_id=? ORDER BY trade_date DESC LIMIT 1",
+            (position.position_id,),
+        ).fetchone()
+        return row[0] if row else position.entry_price
+
+    def risk_event(self, action, reason, date, equity):
+        if not reason.strip():
+            raise ValueError("必须填写风控原因")
+        self.conn.execute(
+            """INSERT INTO risk_events(action,reason,trade_date,sell_rowid,equity,created_at)
+               SELECT ?,?,?,COALESCE(MAX(rowid),0),?,? FROM fills WHERE side='sell'""",
+            (action, reason, date, equity, datetime.now().isoformat()),
+        )
+        if not self._in_cycle:
+            self.conn.commit()
+
+    def risk_pause(self, date, equity, persist=False, simulated_sells=()):
+        last = self.conn.execute("SELECT * FROM risk_events ORDER BY id DESC LIMIT 1").fetchone()
+        if last and last['action'] == 'STOP_NEW':
+            return last['reason']
+        peak = self.conn.execute(
+            "SELECT MAX(equity) FROM equity_snapshots WHERE snapshot_date>?",
+            (last['trade_date'] if last else '',),
+        ).fetchone()[0]
+        peak = max(peak or 0, last['equity'] if last else self.initial_equity or equity)
+        losses = 0
+        checker = AccountKillSwitch()
+        pnls = [t['net_pnl'] for t in ledger_trades(self.conn)
+                if not last or t['sell_rowid'] > last['sell_rowid']]
+        for pnl in pnls + list(simulated_sells):
+            losses = losses + 1 if pnl < 0 else 0
+            if losses >= checker.max_consecutive_losses:
+                break
+        decision = checker.evaluate(AccountState(equity, peak, losses))
+        reason = " / ".join(decision.reasons)
+        if decision.triggered and persist:
+            self.risk_event("STOP_NEW", reason, date, equity)
+        return reason
+
+    def restore_budgets(self, registry, date, sessions):
+        for strategy in registry.enabled():
+            budget = getattr(strategy, "budget", None)
+            if budget is None:
+                continue
+            rows = self.conn.execute(
+                """SELECT ts_code,MAX(trade_date) FROM session_signals
+                WHERE strategy_id=? AND trade_date<=? GROUP BY ts_code""",
+                (strategy.metadata.strategy_id, date),
+            )
+            budget.restore(date, sessions, dict(rows))
+
+    def record_daily_state(self, date, signals, positions, budgets):
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO session_signals VALUES (?,?,?)",
+            [(date, s.strategy_id, s.ts_code) for s in signals],
+        )
+        totals = dict.fromkeys(budgets, 0.0)
+        for t in ledger_trades(self.conn):
+            sid = t["strategy_id"]
+            totals[sid] = totals.get(sid, 0) + t["net_pnl"]
+        for p in positions:
+            sid = p["strategy_id"]
+            totals[sid] = totals.get(sid, 0) + p["net_pnl"]
+            self.conn.execute("INSERT OR REPLACE INTO daily_marks VALUES (?,?,?,?)",
+                              (date, p["position_id"], p["mark_price"], int(p["stale"])))
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO strategy_pnl VALUES (?,?,?,?)",
+            [(date, sid, round(pnl, 2), budgets.get(sid, self.initial_equity))
+             for sid, pnl in totals.items()],
+        )
+        if not self._in_cycle:
+            self.conn.commit()
+
+    def save_snapshot(self, snapshot, payload):
+        self.conn.execute(
+            """INSERT INTO data_snapshots
+            (as_of,trade_date,source,adjustment,is_intraday,payload_json,created_at)
+            VALUES (?,?,?,?,?,?,?)""",
+            (datetime.now().isoformat(timespec="microseconds"), snapshot.trade_date,
+             snapshot.source, snapshot.adjustment, int(snapshot.is_intraday),
+             json.dumps(payload, ensure_ascii=False, default=str), datetime.now().isoformat()),
+        )
+        if not self._in_cycle:
+            self.conn.commit()

@@ -1,0 +1,30 @@
+{
+  "strategies": [
+    {
+      "strategy_id": "quiet-rotation-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:QuietRotation",
+      "sleeve_id": "quiet-rotation-v1",
+      "enabled": true,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.0035
+      }
+    },
+    {
+      "strategy_id": "pullback-rotation-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:PullbackRotation",
+      "sleeve_id": "pullback-rotation-v1",
+      "enabled": true,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.0035
+      }
+    }
+  ]
+}

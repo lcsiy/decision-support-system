@@ -80,7 +80,8 @@ class FeedbackVerifier:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             project_root = os.path.dirname(os.path.dirname(script_dir))
             # 分钟数据存储在 data/minute_data/
-            minute_data_dir = os.path.join(project_root, 'data', 'minute_data')
+            from dss.config import Config
+            minute_data_dir = str(Config.MINUTE_DATA_DIR)
         
         self.data_dir = data_dir
         self.minute_data_dir = minute_data_dir
@@ -258,28 +259,9 @@ class FeedbackVerifier:
     
     def _load_minute_data(self, ts_code: str, date_str: str) -> Optional[pd.DataFrame]:
         """加载指定股票指定日期的分钟数据"""
-        file_code = ts_code.replace('.', '_')
-        file_name = f"{date_str}_{file_code}.csv"
-        file_path = os.path.join(self.minute_data_dir, file_name)
-        
-        if not os.path.exists(file_path):
-            # 尝试前一天
-            prev_date = (datetime.strptime(date_str, '%Y%m%d') - timedelta(days=1)).strftime('%Y%m%d')
-            file_name = f"{prev_date}_{file_code}.csv"
-            file_path = os.path.join(self.minute_data_dir, file_name)
-            
-            if not os.path.exists(file_path):
-                return None
-        
-        try:
-            df = pd.read_csv(file_path)
-            if 'timestamp' in df.columns:
-                df['timestamp'] = pd.to_datetime(df['timestamp'])
-            return df
-        except Exception as e:
-            print(f"  [!] 读取分钟数据失败 {ts_code}: {e}")
-            return None
-    
+        from dss.data_layer.minute_data_repo import MinuteDataRepository
+        return MinuteDataRepository(self.minute_data_dir).read(date_str, ts_code)
+
     def _filter_time_window(self, df: pd.DataFrame, 
                            start_time: str, end_time: str) -> pd.DataFrame:
         """过滤时间窗口内的数据

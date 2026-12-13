@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,17 +18,16 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from dss.config import Config
-from dss.interface_layer.minute_collector import load_required_symbols
+from dss.data_layer.minute_data_repo import MinuteDataRepository
+from dss.data_layer.minute_store import MinuteStore, session_health
+from dss.interface_layer.minute_collector import load_required_symbols, platform_symbols
 
 KEY_WINDOWS = (
     ("auction", "09:25", "09:35"),
+    ("exact_1430", "14:30", "14:31"),
     ("decision_1430", "14:25", "14:35"),
     ("close", "14:55", "15:01"),
 )
-
-
-def _file_path(minute_dir: Path, date_str: str, ts_code: str) -> Path:
-    return Path(minute_dir) / f"{date_str}_{ts_code.replace('.', '_')}.csv"
 
 
 def _normalize_time(value: str) -> str:
@@ -39,28 +39,28 @@ def _normalize_time(value: str) -> str:
 
 def build_coverage(date_str: str, required: List[Dict[str, str]], minute_dir: Path) -> Dict:
     rows = []
+    repo = MinuteDataRepository(minute_dir)
     for item in required:
         code = item["ts_code"]
-        path = _file_path(minute_dir, date_str, code)
-        entry = {"ts_code": code, "name": item.get("name", ""), "file_exists": path.exists()}
-        if not path.exists():
+        df = repo.read(date_str, code)
+        entry = {"ts_code": code, "name": item.get("name", ""), "file_exists": df is not None}
+        if df is None:
             entry.update({"rows": 0, "unique_minutes": 0, "first": None, "last": None, "windows": {}})
             rows.append(entry)
             continue
-        try:
-            df = pd.read_csv(path)
-        except Exception as exc:  # noqa: BLE001
-            entry.update({"rows": 0, "error": str(exc), "windows": {}})
-            rows.append(entry)
-            continue
+        if "time_source" in df:
+            df = df[df.time_source.isin(["quote", "legacy"])]
+        if "quote_date" in df:
+            df = df[df.quote_date.astype(str) == date_str]
         times = [_normalize_time(t) for t in df.get("time", pd.Series(dtype=str)).tolist()]
-        times = [t for t in times if len(t) == 8]
+        times = [t for t in times if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d", t)]
+        minutes = {t[:5] for t in times}
         windows = {}
         for name, start, end in KEY_WINDOWS:
-            windows[name] = sum(1 for t in times if start <= t < end)
+            windows[name] = sum(1 for t in minutes if start <= t < end)
         entry.update({
             "rows": int(len(df)),
-            "unique_minutes": len(set(times)),
+            "unique_minutes": len(minutes),
             "first": min(times) if times else None,
             "last": max(times) if times else None,
             "windows": windows,
@@ -88,18 +88,40 @@ def build_coverage(date_str: str, required: List[Dict[str, str]], minute_dir: Pa
     return {"summary": summary, "symbols": rows}
 
 
+def required_for_day(db_path, day):
+    symbols, _, _ = platform_symbols(db_path, day)
+    required_by_code = {s["ts_code"]: s for s in symbols}
+    report = Path(Config.REPORT_DIR) / f"platform_daily_{day}.json"
+    if report.exists():
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        if payload.get("persisted") and payload.get("trade_date") == day:
+            for key in ("open_positions", "signals", "buys", "sells"):
+                for item in payload.get(key, []):
+                    required_by_code.setdefault(item["ts_code"], item)
+    return list(required_by_code.values())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="分钟数据覆盖率报告")
     parser.add_argument("--date", default=datetime.now().strftime("%Y%m%d"))
-    parser.add_argument("--pool", default=str(Config.SWING_POOL_FILE))
+    parser.add_argument("--pool", help="显式指定旧版持仓文件时按旧版规则检查")
+    parser.add_argument("--db", default=Config.DB_PATH)
     parser.add_argument("--daily-dir", default=str(Config.SWING_DAILY_DIR))
     parser.add_argument("--minute-dir", default=str(Config.MINUTE_DATA_DIR))
     args = parser.parse_args()
 
-    required = load_required_symbols(Path(args.pool), Path(args.daily_dir), args.date)
+    if args.pool:
+        required = load_required_symbols(Path(args.pool), Path(args.daily_dir), args.date)
+    else:
+        required = required_for_day(args.db, args.date)
     result = build_coverage(args.date, required, Path(args.minute_dir))
 
-    report_dir = _PROJECT_ROOT / "data" / "reports"
+    store = MinuteStore(args.minute_dir)
+    sessions = {key: session_health(store, args.date, key) for key in ("morning", "afternoon")}
+    if any(h["batches"] for h in sessions.values()):
+        result["sessions"] = sessions
+
+    report_dir = Path(Config.REPORT_DIR)
     report_dir.mkdir(parents=True, exist_ok=True)
     json_path = report_dir / f"minute_coverage_{args.date}.json"
     json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -109,7 +131,7 @@ def main() -> int:
         f"# 分钟数据覆盖率 {args.date}",
         "",
         f"- 应有：{s['required']} 只",
-        f"- 有文件：{s['present']} 只（{s['coverage_rate']}%）",
+        f"- 有记录：{s['present']} 只（{s['coverage_rate']}%）",
         f"- 缺失：{', '.join(s['missing']) if s['missing'] else '无'}",
         "",
         "| 关键窗口 | 覆盖 | 覆盖率 |",
@@ -117,13 +139,19 @@ def main() -> int:
     ]
     for name, data in s["key_windows"].items():
         lines.append(f"| {name} | {data['covered']} | {data['rate']}% |")
-    lines += ["", "| 代码 | 文件 | 行数 | 唯一分钟 | 首 | 末 | 窗口 |", "|---|---:|---:|---:|---|---|---|"]
+    lines += ["", "| 代码 | 有记录 | 行数 | 唯一分钟 | 首 | 末 | 窗口 |", "|---|---:|---:|---:|---|---|---|"]
     for r in result["symbols"]:
         lines.append(
             f"| {r['ts_code']} | {'✅' if r['file_exists'] else '❌'} | {r.get('rows', 0)} | "
             f"{r.get('unique_minutes', 0)} | {r.get('first')} | {r.get('last')} | "
             f"{json.dumps(r.get('windows', {}), ensure_ascii=False)} |"
         )
+    if "sessions" in result:
+        lines.extend(["", "## 全市场采集（按全天计划核对）", ""])
+        for label, h in zip(("上午", "下午"), sessions.values()):
+            lines.append(f"- {label}快照 {h['batches']}/{h['planned']} 轮，最慢 {h['peak_seconds']:.2f} 秒，"
+                         f"标准线 {h['bar_slots']}/120 个时点，缺 {len(h['missing'])} 轮，"
+                         f"异常 {len(h['incomplete'])} 轮，标准线不足 {len(h['thin_bars'])} 轮")
     md_path = report_dir / f"minute_coverage_{args.date}.md"
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

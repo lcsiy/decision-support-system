@@ -4,8 +4,7 @@ description: >-
   A-share (A股) multi-strategy trading decision support system (v13) integrated with
   OpenClaw. Runs in advisory + simulated ledger persistence mode (TRADING_MODE=paper,
   no real broker auto-trading): generates daily buy/sell/hold reference signals across
-  multiple strategy sleeves (reversal-lowliq-v1, trend-pullback-v2, momentum-daily-v2,
-  oversold-reversal-v2), persists decisions/orders/fills/positions/equity to SQLite
+  one short-term rotation sleeve (size-switch-v1), persists decisions/orders/fills/positions/equity to SQLite
   ledger v3 (data/decisions.db), and outputs daily Markdown/JSON reports. Includes
   batch local market warehouse + 14:30 intraday realtime fail-closed synthesis,
   legacy tail-session analysis, minute-level data collection, feedback optimization,
@@ -26,13 +25,19 @@ compatibility: python>=3.10 (.venv/bin/python), tushare, pandas, numpy, python-d
 ### 与旧版（v11.1）运行方式的主要变化
 1. **默认入口已切至新平台**：`python -m dss.swing_cli ...`（推荐 `.venv/bin/python -m dss.platform_cli ...` 或 `.venv/bin/python -m dss.swing_cli ...`）现已默认路由到多策略平台，原有 `run` / `pool` / `history` / `buy` / `sell` 命令名保持兼容，并新增 `status`、`export-legacy`。
 2. **持久化改为 SQLite v3 账本**：日常决策、模拟订单/成交（含 A 股佣金/印花税/过户费/滑点）、分策略持仓与每日净值快照统一写入 `data/decisions.db`（带 `strategy_id`/`sleeve_id` 与幂等主键），每日参考报告写入 `data/reports/platform_daily_YYYYMMDD.{md,json}`；旧 `data/swing/swing_pool.json` 退役为只读导出。
-3. **默认策略组合由清单驱动**：通过 `config/strategies.json` 统一启停与版本校验（当前默认启用 `reversal-lowliq-v1`、`trend-pullback-v2`、`momentum-daily-v2`、`oversold-reversal-v2`，v1 保持禁用）。
+3. **默认策略组合由清单驱动**：通过 `config/strategies.json` 统一启停与版本校验（当前模拟启用 `size-switch-v1`）。
 4. **盘中 14:30 实时 fail-closed + 本地批量仓**：盘后/历史日期直接从本地批量仓 `data/warehouse/market.db` 增量同步并计算全市场特征；14:30 盘中当日尚无日线时，自动用实时行情（`sh000001` 指数 + 全主板批量实时报价）在内存合成当日特征与市场宽度，非交易日或关键实时数据异常时直接 `DataUnavailable` 阻断新开仓，绝不回退 T-1。
 5. **一键回滚旧路径**：如需回退旧版 `SwingOrchestrator` + LLM 辩论路径，只需传 `--legacy` 或设置 `DSS_LEGACY_SWING=1`。
 
 ---
 
 ## 快速开始
+
+默认模拟账户本金为 10 万元，使用 `data/decisions.db`。本金与文件名独立。切换前的交易和净值保留在同库 `archive_*` 表，使用 `.venv/bin/python -m dss.platform_cli history --include-legacy` 查看历史平仓。旧记录不参与当前资金、持仓、风控与绩效计算。日常执行按当时报价模拟，原有费用和滑点仍计入成本。指定历史日期或本地仓回退至往日时，默认使用 `data/replays/YYYYMMDD/` 中的独立账本和报告。
+
+连续 5 笔净亏损或权益回撤达到 10% 时暂停新增仓位，继续处理退出。用 `.venv/bin/python -m dss.platform_cli status` 查看原因。人工复核决定恢复后，运行 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"`，系统记录原因并重新开始统计风控区间。
+
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ### 运行环境
 在项目根目录（`/home/administrator/.openclaw/workspace/skills/decision-support-system`）下使用项目虚拟环境 `.venv/bin/python` 执行：
@@ -142,7 +147,7 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 # 超短线尾盘分析（14:15-15:00）
 .venv/bin/python -m dss.interface_layer.tail_analysis --top 5
 
-# 分钟级数据采集
+# 沪深主板全量快照、股票一分钟 K 线与 7 个指数快照，存入 data/minute_data/minutes.db
 .venv/bin/python -m dss.interface_layer.minute_collector --session morning
 .venv/bin/python -m dss.interface_layer.minute_collector --session afternoon
 
@@ -156,11 +161,10 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 
 | Strategy ID | Sleeve | Horizon | 默认状态 | 核心逻辑 |
 |---|---|---|---|---|
-| `reversal-lowliq-v1` | `reversal-lowliq` | 1–5 日 | **启用**（权重 0.20） | 主板低流动性 30% + 20 日超跌反转，uptrend/range 参与，5 日持有 |
-| `trend-pullback-v2` | `trend-pullback-v2` | 3–10 日 | **启用**（权重 0.40） | MA20>MA60 趋势回踩 MA5/10 + RSI6(30–45) + 相对强度 + 成本过滤，1R 保本 / MA10 跟踪 |
-| `momentum-daily-v2` | `momentum-daily-v2` | 1–2 日 | **启用**（权重 0.20） | 战略分 ≥40 + 池内前 10% + 量比 >1.5 + 成本覆盖 ≥2×，次日退出 |
-| `oversold-reversal-v2` | `oversold-v2` | 1–5 日 | **启用**（权重 0.20） | RSI2/BIAS/布林下轨 + 恐慌宽度 + 次日确认，3–5 日时间止损 |
-| `*-v1`（动量/回踩/超跌） | — | — | 禁用 | 仅保留只读对比，默认不启用 |
+| `size-switch-v1` | `size-switch-v1` | 1–5 日 | 模拟启用，权重 100% | 主板小市值轮动，风格持续走弱时转大盘低波 |
+| 其余策略 | — | — | 停用 | 用于历史比较及存量持仓复核 |
+
+10 万元全部纳入策略预算，单票不超过权益 20%，同时最多 3 只，每日最多 1 次新开仓，单笔计划止损风险不超过 0.8%。整手定仓后估算往返成本不得超过 0.30%。运行 `.venv/bin/python scripts/compare_active_short.py` 比较持续交易及日常风控暂停两种情况。日常模拟遇到账户暂停仍须人工复核。
 
 > 修改 `config/strategies.json` 的 `enabled` 即可启用或停用单个策略；每次运行都会计算并记录 `config_hash`。
 

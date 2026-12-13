@@ -1,15 +1,6 @@
-"""
-分钟数据仓库 — 分钟级CSV数据的统一读写抽象。
-
-从 ultra_short_tail_analysis.py 和 simplified_minute_collector.py 中
-提取所有 CSV 文件 I/O 逻辑，统一路径解析和读写规则。
-
-文件命名规范: {YYYYMMDD}_{ts_code_with_underscore}.csv
-示例: 20260103_600036_SH.csv
-"""
-
+"""分时行情访问层，历史 CSV 只读兼容。"""
+from .minute_store import MinuteStore, quote_tuple
 import json
-import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -19,7 +10,7 @@ import pandas as pd
 
 class MinuteDataRepository:
     """
-    分钟数据仓库 — 读写分钟级 CSV 数据。
+    分钟数据仓库 — SQLite 快照与旧 CSV 兼容读取。
 
     使用方式:
         repo = MinuteDataRepository(Path("data/minute_data"))
@@ -32,6 +23,7 @@ class MinuteDataRepository:
         Args:
             data_dir: 分钟数据存储目录
         """
+        self.store = MinuteStore(data_dir)
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -48,6 +40,10 @@ class MinuteDataRepository:
         Returns:
             DataFrame 或 None（文件不存在或读取失败）
         """
+        if self.store.path.exists():
+            frame = self.store.series(date_str, ts_code)
+            if not frame.empty:
+                return frame
         file_path = self._resolve_path(date_str, ts_code)
         if file_path is None:
             return None
@@ -79,46 +75,26 @@ class MinuteDataRepository:
 
         if 'timestamp' in df.columns:
             start_time = datetime.now() - timedelta(minutes=minutes)
-            tail = df[df['timestamp'] >= start_time]
+            tail = df[(df['timestamp'] >= start_time) & (df['timestamp'] <= datetime.now())]
             if len(tail) >= 3:
                 return tail
 
-        # 回退：最后 30% 的数据
-        return df.tail(int(len(df) * 0.3))
-
-    # ---- 公共写接口 ----
+        return None
 
     def append_snapshot(self, date_str: str, ts_code: str, record: Dict[str, Any]) -> bool:
-        """
-        追加一条分钟数据记录到 CSV 文件。
-
-        Args:
-            date_str: 日期字符串
-            ts_code: 股票代码
-            record: 单条分钟数据记录 (dict)
-
-        Returns:
-            True 表示写入成功
-        """
-        file_path = self._file_path(date_str, ts_code)
-        new_row = pd.DataFrame([record])
-
-        try:
-            if file_path.exists():
-                existing = pd.read_csv(file_path)
-                # 跳过重复时间戳
-                if 'timestamp' in existing.columns:
-                    ts = record.get('timestamp', '')
-                    if ts and ts in existing['timestamp'].values:
-                        return False
-                combined = pd.concat([existing, new_row], ignore_index=True)
-            else:
-                combined = new_row
-
-            combined.to_csv(file_path, index=False, encoding='utf-8')
-            return True
-        except Exception:
-            return False
+        """补录决策时点快照，不把单只股票冒充完整批次。"""
+        minute = str(record["timestamp"])[:16]
+        if minute[:10].replace("-", "") != date_str:
+            raise ValueError("报价日期与交易日期不符")
+        slot = minute[11:]
+        with self.store.connect(write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM minute_quotes WHERE day=? AND slot=? AND code=? AND state='ok'",
+                          (date_str, slot, ts_code)).fetchone():
+                return False
+            from .minute_store import INSERT
+            db.execute(INSERT, quote_tuple(date_str, slot, ts_code, record, seq=-1, source="decision"))
+        return True
 
     # ---- 验证白名单 ----
 
@@ -168,7 +144,7 @@ class MinuteDataRepository:
 
     def file_exists(self, date_str: str, ts_code: str) -> bool:
         """检查分钟数据文件是否存在"""
-        return self._file_path(date_str, ts_code).exists()
+        return self.read(date_str, ts_code) is not None
 
     # ---- 内部方法 ----
 

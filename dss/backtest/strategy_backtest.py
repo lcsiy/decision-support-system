@@ -2,36 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from copy import deepcopy
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from dss.analysis_engine.features import row_to_features
-from dss.backtest.broker import SimBroker
+from dss.backtest.replay import PanelFeed, Replay, replay_day
+from dss.kernel.registry import StrategyRegistry
 from dss.backtest.validation import deflated_sharpe_ratio, sharpe_ratio, two_x_cost_stress
-from dss.domain.models import MarketSnapshot, Position, PositionStatus, SignalAction
-from dss.domain.regime import (
-    MediumTermRegimePolicy,
-    MomentumRegimePolicy,
-    OversoldRegimePolicy,
-    ReversalRegimePolicy,
-    UptrendMomentumPolicy,
-)
+from dss.performance.metrics import account_metrics
 from dss.ledger.fees import FeeModel
 from dss.performance.metrics import compute_trade_metrics
-from dss.risk_management.sizing import PositionSizer, SizeRequest, SizingConfig
 from dss.strategies.common import is_main_board
 
 
 @dataclass(frozen=True)
 class StrategyBacktestConfig:
-    initial_cash: float = 1_000_000.0
+    initial_cash: float = 100_000.0
     max_positions: int = 3
-    risk_per_trade_pct: float = 0.005
+    risk_per_trade_pct: Optional[float] = None
     max_position_pct: float = 0.20
     slippage_bps: float = 0.0
     extra_cost_pct: float = 0.2
+    observe_pause: bool = False
 
 
 @dataclass
@@ -58,29 +53,6 @@ class StrategyBacktestResult:
         }
 
 
-def _bar_values(row: pd.Series) -> Dict[str, Any]:
-    return {
-        "ts_code": str(row.get("ts_code", "")),
-        "trade_date": str(row.get("trade_date", "")),
-        "open": float(row.get("open") or 0),
-        "high": float(row.get("high") or 0),
-        "low": float(row.get("low") or 0),
-        "close": float(row.get("close") or 0),
-        "pre_close": float(row.get("prev_close") or row.get("close") or 0),
-        "volume": float(row.get("vol") or 1),
-        "suspended": bool(row.get("suspended", False)),
-        "name": str(row.get("name", "") or ""),
-    }
-
-
-def _snapshot(date: str, features: Dict[str, Dict[str, Any]], state: Dict[str, Any]) -> MarketSnapshot:
-    return MarketSnapshot(
-        as_of=date, trade_date=date, source="warehouse_backtest",
-        adjustment="none", is_intraday=False, features=features,
-        index_state=dict(state),
-    )
-
-
 def run_strategy_backtest(
     panel: pd.DataFrame,
     states_by_date: Mapping[str, Dict[str, Any]],
@@ -98,124 +70,44 @@ def run_strategy_backtest(
     if df.empty:
         raise ValueError("回测区间内无主板数据")
 
-    broker = SimBroker(
-        initial_cash=cfg.initial_cash,
-        fee_model=FeeModel(),
-        slippage_bps=cfg.slippage_bps,
-    )
-    sizer = PositionSizer(SizingConfig(
-        risk_per_trade_pct=cfg.risk_per_trade_pct,
-        max_position_pct=cfg.max_position_pct,
-        max_sector_pct=1.0,
-        max_gross_exposure=1.0,
-    ))
-    dates = sorted(df["trade_date"].astype(str).unique())
-    date_index = {d: i for i, d in enumerate(dates)}
-    policies = {
-        "momentum-v1": MomentumRegimePolicy(),
-        "oversold-v1": OversoldRegimePolicy(),
-        "medium-term-v1": MediumTermRegimePolicy(),
-        "uptrend-momentum-v1": UptrendMomentumPolicy(),
-        "reversal-v1": ReversalRegimePolicy(),
-    }
-    policy = policies.get(str((strategy.metadata.regime_policy or {}).get("policy", "")))
-    equity_curve: List[dict] = []
-
-    for date, day_df in df.groupby("trade_date", sort=True):
-        date = str(date)
-        features = {
-            str(row["ts_code"]): row_to_features(row)
-            for _, row in day_df.iterrows()
-        }
-        bars = {str(row["ts_code"]): _bar_values(row) for _, row in day_df.iterrows()}
-        prices = {code: bar["close"] for code, bar in bars.items()}
-        broker.mark(prices)
-        state = dict(states_by_date.get(date) or {})
-
-        # 1) 策略复核退出
-        held_map = {
-            code: date_index.get(date, 0) - date_index.get(str(pos.entry_date), date_index.get(date, 0))
-            for code, pos in broker.positions.items()
-        }
-        state["trading_days_map"] = held_map
-        snap = _snapshot(date, features, state)
-        for code in list(broker.positions):
-            pos = broker.positions[code]
-            f = features.get(code)
-            if f is None:
-                continue
-            domain_pos = Position(
-                position_id=code, strategy_id=strategy.metadata.strategy_id,
-                sleeve_id="backtest", ts_code=code, qty=pos.qty,
-                entry_price=pos.entry_price, entry_date=pos.entry_date,
-                stop_price=pos.stop_price, highest_price=pos.highest_price,
-            )
-            review = strategy.review_position(domain_pos, snap)
-            if review.action != SignalAction.SELL:
-                continue
-            bar = bars[code]
-            # 隔夜跳空：开盘已跌破止损则按开盘价成交
-            exit_price = bar["open"] if bar["open"] > 0 and bar["open"] <= pos.stop_price else bar["close"]
-            broker.sell(
-                date, code, exit_price, bar["pre_close"],
-                reason=review.reason,
-                volume=bar["volume"], suspended=bar["suspended"],
-            )
-
-        # 2) 策略入场（受该策略 regime policy 约束）
-        decision = None
-        if policy is not None and state.get("snapshot") is not None:
-            decision = policy.evaluate(state["snapshot"])
-        allow_new = decision.allow_new if decision is not None else True
-        size_multiplier = decision.size_multiplier if decision is not None else 1.0
-        portfolio = {
-            "equity": broker.equity(prices),
-            "cash": broker.cash,
-            "positions": [{"ts_code": p.ts_code} for p in broker.positions.values()],
-        }
-        signals = strategy.generate_signals(snap, portfolio) or []
-        for signal in signals:
-            if not allow_new:
-                break
-            if len(broker.positions) >= cfg.max_positions:
-                break
-            if signal.ts_code in broker.positions:
-                continue
-            bar = bars.get(signal.ts_code)
-            if bar is None or bar["suspended"]:
-                continue
-            entry = float(signal.entry_price or bar["close"])
-            stop = float(signal.stop_price or entry * 0.95)
-            if entry <= 0 or stop >= entry:
-                continue
-            size = sizer.size(SizeRequest(
-                equity=broker.equity(prices), entry_price=entry, stop_price=stop,
-            ))
-            if not size.approved:
-                continue
-            qty = int(size.shares * float(size_multiplier)) // 100 * 100
-            if qty <= 0:
-                continue
-            broker.buy(
-                date, signal.ts_code, entry, bar["pre_close"], qty,
-                stop_price=stop, name=bar["name"], volume=bar["volume"],
-                suspended=bar["suspended"],
-            )
-
-        equity_curve.append({
-            "date": date, "equity": broker.equity(prices),
-            "cash": round(broker.cash, 2), "positions": len(broker.positions),
-        })
-
-    pnls = [float(t["pnl_pct"]) for t in broker.trades]
-    metrics = compute_trade_metrics(pnls, weight=1.0 / cfg.max_positions)
+    # 单策略研究只替换注册表，复核、预算、风控、费用与账本仍走日常入口。
+    strategy = deepcopy(strategy)
+    meta = strategy.metadata
+    strategy.metadata = replace(meta, risk_profile={
+        **meta.risk_profile,
+        "risk_per_trade_pct": (cfg.risk_per_trade_pct if cfg.risk_per_trade_pct is not None
+                               else meta.risk_profile.get("risk_per_trade_pct", 0.005)),
+        "max_position_pct": cfg.max_position_pct,
+    })
+    registry = StrategyRegistry()
+    registry.register(strategy)
+    replay = Replay(registry, max_positions=cfg.max_positions, observe_pause=cfg.observe_pause)
+    fees = FeeModel(slippage_bps=FeeModel().slippage_bps + cfg.slippage_bps)
+    sectors = dict(zip(df.ts_code, df.industry)) if "industry" in df else {}
+    feed = PanelFeed(df, states_by_date, sectors)
+    equity_curve, trades = [], []
+    with TemporaryDirectory(prefix="dss-strategy-") as directory:
+        for day in feed:
+            result = replay_day(feed, directory, cfg.initial_cash, replay, fees)
+            for sale in result["sells"]:
+                cost = fees.net_pnl(sale["entry_price"], sale["exit_price"], sale["qty"])
+                trades.append({
+                    "ts_code": sale["ts_code"], "buy_date": sale["entry_date"], "sell_date": day,
+                    "qty": sale["qty"], "buy_price": sale["entry_price"], "sell_price": sale["exit_price"],
+                    "pnl_pct": sale["pnl_pct"], "pnl": sale["net_pnl"], "fees": cost["total_fees"],
+                    "reason": sale["reason"],
+                })
+            equity_curve.append({"date": day, **result["account"], "positions": len(result["open_positions"])})
+    pnls = [t["pnl_pct"] for t in trades]
+    metrics = result["performance"]
+    metrics.update(account_metrics([row["equity"] for row in equity_curve], cfg.initial_cash))
     stressed = compute_trade_metrics(
         two_x_cost_stress(pnls, cfg.extra_cost_pct), weight=1.0 / cfg.max_positions,
     )
     dsr = deflated_sharpe_ratio(sharpe_ratio(pnls), len(pnls), trials=1) if pnls else 0.0
-    mfe_mae = _compute_mfe_mae(panel, broker.trades)
+    mfe_mae = _compute_mfe_mae(panel, trades)
     return StrategyBacktestResult(
-        trades=broker.trades,
+        trades=trades,
         equity_curve=equity_curve,
         metrics=metrics,
         final_equity=equity_curve[-1]["equity"] if equity_curve else cfg.initial_cash,

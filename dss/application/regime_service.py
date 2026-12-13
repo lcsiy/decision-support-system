@@ -184,3 +184,29 @@ def policy_for_metadata(
     if name not in policies:
         raise ValueError(f"{metadata.strategy_id} 引用了未知 regime policy: {name}")
     return policies[name]
+
+
+def strategy_decisions(registry, state):
+    """日常与历史快照共用相同的策略环境规则。"""
+    from types import SimpleNamespace
+    from dss.domain.regime import (
+        MediumTermRegimePolicy, MomentumRegimePolicy, OversoldRegimePolicy,
+        ReversalRegimePolicy, RotationRegimePolicy, UptrendMomentumPolicy,
+    )
+    policies = {cls.name: cls() for cls in (
+        MediumTermRegimePolicy, MomentumRegimePolicy, OversoldRegimePolicy,
+        ReversalRegimePolicy, RotationRegimePolicy, UptrendMomentumPolicy,
+    )}
+    snap = state.get("snapshot") or SimpleNamespace(
+        base_regime=state.get("regime", "crisis"),
+        strategic_score=state.get("strategic_score", 0),
+        data_complete=state.get("data_complete", False),
+        breadth_thrust=state.get("breadth_thrust", False),
+        breadth_today=state.get("breadth_today") or 0,
+        index_change_pct=state.get("index_change_pct", 0),
+        breadth_ema10=state.get("breadth_ema10", 0),
+    )
+    return {
+        strategy.metadata.strategy_id: policy_for_metadata(strategy.metadata, policies).evaluate(snap)
+        for strategy in registry.enabled() if strategy.metadata.regime_policy.get("policy")
+    }

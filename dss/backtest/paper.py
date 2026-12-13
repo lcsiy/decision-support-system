@@ -12,7 +12,7 @@ from dss.performance.metrics import compute_trade_metrics
 
 @dataclass(frozen=True)
 class PaperConfig:
-    initial_cash: float = 1_000_000.0
+    initial_cash: float = 100_000.0
     slippage_bps: float = 5.0
 
 

@@ -46,11 +46,11 @@ class _FakeMarketData:
 def _feature(close=10.0, **overrides):
     base = dict(
         open=close * 0.99, high=close * 1.02, low=close * 0.98, close=close,
-        pct_chg=3.0, vol_ratio=1.8, close_pos=0.85,
+        pct_chg=3.0, vol_ratio=1.8, close_pos=0.85, amount=50_000_000, vol=50_000,
         ma5=close * 0.99, ma10=close * 0.98, ma20=close * 0.95, ma60=close * 0.90,
         atr14=0.35, rsi6=40.0, rsi2=50.0, bias20=-1.0, boll_lower=close * 0.90,
         prev_high=close * 1.01, high_20=close * 1.05, swing_low_10=close * 0.94,
-        ret_20d=-8.0, total_mv=1e10, listed_days=500, amount_ma20=1.5e8,
+        ret_5d=1.0, ret_20d=-8.0, total_mv=1e10, listed_days=500, amount_ma20=1.5e8,
         is_st=False, suspended=False, is_limit_up=False, is_one_word=False,
         in_earnings_window=False, in_unlock_window=False, data_gap="", stale=False,
     )
@@ -75,7 +75,7 @@ def _make_snapshots():
             "index_ret_20d": 2.0,
         },
         features={
-            "000001.SZ": _feature(close=10.0, ret_20d=-12.0, pct_chg=5.0, vol_ratio=2.0),
+            "000001.SZ": _feature(close=10.0, ret_20d=-12.0, pct_chg=4.0, vol_ratio=1.2),
             "000002.SZ": _feature(close=20.0, ret_20d=8.0, rsi6=36.0, vol_ratio=1.0, open=19.8),
         },
     )
@@ -105,7 +105,15 @@ def _make_snapshots():
 def test_default_manifest_loads_and_validates():
     registry, manifests, digest = platform_cli.load_strategy_registry()
     enabled_ids = [s.metadata.strategy_id for s in registry.enabled()]
-    assert set(enabled_ids) == {
+    assert enabled_ids == ["size-switch-v1"]
+    assert registry.get("size-switch-v1").metadata.capital_weight == 1.0
+    assert len(digest) == 64
+
+
+def test_p0_manifest_loads_and_validates():
+    registry, manifests, digest = platform_cli.load_strategy_registry(
+        platform_cli.DEFAULT_MANIFEST_PATH.with_name("strategies_p0.json"))
+    assert {s.metadata.strategy_id for s in registry.enabled()} == {
         "reversal-lowliq-v1",
         "trend-pullback-v2",
         "momentum-daily-v2",
@@ -403,7 +411,7 @@ def test_platform_market_data_intraday_uses_sh000001_and_carries_st_mcap(tmp_pat
                 if codes == ["sh000001"]:
                     return {"sh000001": {"price": 3350.0, "pre_close": 3330.0, "open": 3335.0, "high": 3360.0, "low": 3325.0}}
                 return {
-                    "000001.SZ": {"date": self.quote_date, "name": "平安银行", "price": 12.0, "pre_close": 11.5, "open": 11.6, "high": 12.1, "low": 11.5, "volume": 20000000, "amount": 2.4e8},
+                    "000001.SZ": {"date": self.quote_date, "time": "14:30:05", "name": "平安银行", "price": 12.0, "pre_close": 11.5, "open": 11.6, "high": 12.1, "low": 11.5, "volume": 20000000, "amount": 2.4e8},
                     "000002.SZ": {"date": self.quote_date, "name": "ST测试", "price": 11.0, "pre_close": 11.1, "open": 11.1, "high": 11.2, "low": 10.9, "volume": 10000000, "amount": 1.1e8},
                 }
 
@@ -415,6 +423,7 @@ def test_platform_market_data_intraday_uses_sh000001_and_carries_st_mcap(tmp_pat
         assert snap.source == "realtime" and snap.is_intraday is True
         assert snap.index_state["data_complete"] is True
         assert ["sh000001"] in seen_calls
+        assert snap.features["000001.SZ"]["quote_time"] == "14:30:05"
         assert snap.features["000001.SZ"]["total_mv"] == 1e10
         assert snap.features["000001.SZ"]["is_st"] is False
         assert snap.features["000002.SZ"]["is_st"] is True

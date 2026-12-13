@@ -20,6 +20,7 @@ from dss.backtest.gates import check_live_gate
 from dss.backtest.prepare import build_regime_states, load_panel_from_warehouse
 from dss.backtest.strategy_backtest import StrategyBacktestConfig, run_strategy_backtest
 from dss.config import Config
+from dss.platform_cli import load_strategy_registry
 from dss.data_layer.warehouse import Warehouse
 from dss.strategies.momentum import MomentumDailyStrategy
 from dss.strategies.momentum_v2 import MomentumDailyV2
@@ -27,11 +28,17 @@ from dss.strategies.momentum_uptrend_v3 import MomentumUptrendV3
 from dss.strategies.oversold_reversal import OversoldReversalStrategy
 from dss.strategies.oversold_reversal_v2 import OversoldReversalV2
 from dss.strategies.reversal_lowliq import ReversalLowLiquidityStrategy
+from dss.strategies.short_rotation import (
+    AdaptivePullbackRotation, AdaptiveQuietRotation, QuietRotation, PullbackRotation, SizeRotation,
+)
 from dss.strategies.trend_pullback import TrendPullbackStrategy
 from dss.strategies.trend_pullback_v2 import TrendPullbackV2
 
 
 def strategy_by_name(name: str):
+    registry, _, _ = load_strategy_registry()
+    if any(s.metadata.strategy_id == name for s in registry.all()):
+        return registry.get(name)
     return {
         "momentum-daily-v1": MomentumDailyStrategy,
         "momentum-daily-v2": MomentumDailyV2,
@@ -41,6 +48,11 @@ def strategy_by_name(name: str):
         "oversold-reversal-v1": OversoldReversalStrategy,
         "oversold-reversal-v2": OversoldReversalV2,
         "reversal-lowliq-v1": ReversalLowLiquidityStrategy,
+        "adaptive-quiet-v1": AdaptiveQuietRotation,
+        "adaptive-pullback-v1": AdaptivePullbackRotation,
+        "quiet-rotation-v1": QuietRotation,
+        "size-rotation-v1": SizeRotation,
+        "pullback-rotation-v1": PullbackRotation,
     }[name]()
 
 
@@ -50,16 +62,19 @@ def main() -> int:
         "momentum-daily-v1", "momentum-daily-v2", "momentum-uptrend-v3",
         "trend-pullback-v1", "trend-pullback-v2",
         "oversold-reversal-v1", "oversold-reversal-v2",
-        "reversal-lowliq-v1",
+        "adaptive-quiet-v1", "adaptive-pullback-v1", "guarded-quiet-v1", "guarded-size-v1", "size-switch-v1",
+        "reversal-lowliq-v1", "quiet-rotation-v1", "size-rotation-v1", "pullback-rotation-v1",
     ])
     parser.add_argument("--start", default="20230101")
     parser.add_argument("--end", default="20251231")
-    parser.add_argument("--initial-cash", type=float, default=1_000_000.0)
+    parser.add_argument("--initial-cash", type=float, default=100_000.0)
+    parser.add_argument("--risk-per-trade", type=float, help="覆盖单笔风险比例，如 0.0035")
     parser.add_argument("--max-positions", type=int, default=3)
+    parser.add_argument("--continuous", action="store_true", help="仅回测记录账户暂停，继续按策略交易")
     parser.add_argument("--paper-weeks", type=int, default=0)
     args = parser.parse_args()
 
-    warehouse = Warehouse(Config.DATA_DIR / "warehouse" / "market.db")
+    warehouse = Warehouse.read_only(Config.DATA_DIR / "warehouse" / "market.db")
     try:
         panel = load_panel_from_warehouse(warehouse, args.start, args.end)
         states = build_regime_states(panel, warehouse)
@@ -72,6 +87,8 @@ def main() -> int:
         config=StrategyBacktestConfig(
             initial_cash=args.initial_cash,
             max_positions=args.max_positions,
+            risk_per_trade_pct=args.risk_per_trade,
+            observe_pause=args.continuous,
         ),
     )
     gate_ok, gate_reasons = check_live_gate(
@@ -85,6 +102,7 @@ def main() -> int:
     report = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "strategy": args.strategy,
+        "continuous": args.continuous,
         "start": args.start,
         "end": args.end,
         "metrics": result.metrics,
@@ -102,7 +120,8 @@ def main() -> int:
     }
     out_dir = _PROJECT_ROOT / "data" / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"backtest_{args.strategy}_{args.start}_{args.end}.json"
+    suffix = "_continuous" if args.continuous else ""
+    out = out_dir / f"backtest_{args.strategy}_{args.start}_{args.end}{suffix}.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"WROTE {out}")

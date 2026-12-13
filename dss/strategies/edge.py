@@ -65,6 +65,14 @@ class SignalBudget:
     _recent_dates: List[str] = field(default_factory=list)
     _last_signal_date: Dict[str, str] = field(default_factory=dict)
 
+    def restore(self, trade_date: str, sessions: List[str], history: Dict[str, str]) -> None:
+        """以已落账的信号恢复预算，漏跑的交易日仍计入冷却期。"""
+        self._day = trade_date
+        self._recent_dates = sorted({d for d in sessions if d < trade_date})[-self.cooldown_days:] if self.cooldown_days else []
+        self._recent_dates.append(trade_date)
+        self._last_signal_date = dict(history)
+        self._count = sum(d == trade_date for d in history.values())
+
     def start_day(self, trade_date: str) -> None:
         trade_date = str(trade_date)
         if trade_date == self._day:

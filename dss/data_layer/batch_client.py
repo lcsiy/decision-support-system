@@ -140,7 +140,7 @@ class TushareBatchClient:
     ) -> pd.DataFrame:
         if use_cache and not force:
             cached = self._read_cache(api, kwargs)
-            if cached is not None:
+            if cached is not None and not cached.empty:
                 return cached
 
         cfg = self.configs.get(api, ApiConfig())
@@ -152,7 +152,7 @@ class TushareBatchClient:
                 df = fn()
                 if df is None:
                     df = pd.DataFrame()
-                if use_cache:
+                if use_cache and not df.empty:
                     self._write_cache(api, kwargs, df)
                 return df
             except Exception as exc:  # noqa: BLE001
@@ -414,6 +414,7 @@ class TushareBatchClient:
         cal = self.trade_cal(start_date, end_date)
         if cal is None or cal.empty or "is_open" not in cal.columns:
             raise DataUnavailable("trade_calendar", "trade_cal empty/invalid")
+        self.warehouse.upsert_df("trade_cal", cal[["cal_date", "is_open"]], ("cal_date",))
         open_dates = sorted(
             str(d) for d in cal.loc[pd.to_numeric(cal["is_open"], errors="coerce").fillna(0) == 1, "cal_date"]
             if str(d) <= str(end_date)
@@ -423,7 +424,8 @@ class TushareBatchClient:
         done = skipped = 0
         errors = []
         for date in open_dates:
-            if self.warehouse.has("breadth", "trade_date", date) and not force:
+            if (not force and all(self.warehouse.has(t, "trade_date", date)
+                                  for t in ("breadth", "daily", "daily_basic"))):
                 skipped += 1
                 continue
             try:

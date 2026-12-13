@@ -1,0 +1,143 @@
+{
+  "strategies": [
+    {
+      "strategy_id": "guarded-quiet-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:GuardedQuiet",
+      "sleeve_id": "guarded-quiet-v1",
+      "enabled": true,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.008,
+        "allocation": "active-short",
+        "capital_weight": 0.5
+      }
+    },
+    {
+      "strategy_id": "guarded-size-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:GuardedSize",
+      "sleeve_id": "guarded-size-v1",
+      "enabled": true,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.008,
+        "allocation": "active-short",
+        "capital_weight": 0.5
+      }
+    },
+    {
+      "strategy_id": "adaptive-quiet-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:AdaptiveQuietRotation",
+      "sleeve_id": "adaptive-quiet-v1",
+      "enabled": false,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.0035
+      }
+    },
+    {
+      "strategy_id": "adaptive-pullback-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.short_rotation:AdaptivePullbackRotation",
+      "sleeve_id": "adaptive-pullback-v1",
+      "enabled": false,
+      "config": {
+        "max_per_day": 1,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3,
+        "risk_per_trade_pct": 0.0035
+      }
+    },
+    {
+      "strategy_id": "reversal-lowliq-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.reversal_lowliq:ReversalLowLiquidityStrategy",
+      "sleeve_id": "reversal-lowliq",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5,
+        "max_round_trip_pct": 0.3
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "trend-pullback-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.trend_pullback_v2:TrendPullbackV2",
+      "sleeve_id": "trend-pullback-v2",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "momentum-daily-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.momentum_v2:MomentumDailyV2",
+      "sleeve_id": "momentum-daily-v2",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "oversold-reversal-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.oversold_reversal_v2:OversoldReversalV2",
+      "sleeve_id": "oversold-v2",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "momentum-daily-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.momentum:MomentumDailyStrategy",
+      "sleeve_id": "momentum-daily",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "trend-pullback-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.trend_pullback:TrendPullbackStrategy",
+      "sleeve_id": "trend-pullback",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "oversold-reversal-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.oversold_reversal:OversoldReversalStrategy",
+      "sleeve_id": "oversold",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    }
+  ]
+}

@@ -136,6 +136,43 @@ class PortfolioPerformance:
         }
 
 
+def ledger_trades(conn, include_legacy=False, *, archived=False):
+    """按成交成本计算闭合交易，稳定使用卖出成交顺序统计连亏。"""
+    prefix = "archive_" if archived else ""
+    query = f"""
+        SELECT p.*, COALESCE(f.costs,0) costs, COALESCE(f.buy_cost,0) buy_cost,
+               COALESCE(f.sell_rowid,0) sell_rowid
+          FROM {prefix}positions p LEFT JOIN (
+              SELECT position_id, SUM(fees+slippage) costs,
+                     SUM(CASE WHEN side='buy' THEN fees+slippage ELSE 0 END) buy_cost,
+                     MAX(CASE WHEN side='sell' THEN rowid ELSE 0 END) sell_rowid
+                FROM {prefix}fills GROUP BY position_id
+          ) f ON f.position_id=p.position_id
+         WHERE p.status='closed' AND p.duplicate_of IS NULL
+           AND p.entry_price>0 AND p.exit_price IS NOT NULL
+           AND (? OR (p.legacy=0 AND p.strategy_id!='swing-legacy'))
+         ORDER BY p.exit_date, sell_rowid, p.position_id
+    """
+    trades = []
+    for row in conn.execute(query, (int(include_legacy),)):
+        t = dict(row)
+        qty = t['quantity'] or 1  # 历史仅有价格的记录保留价差收益
+        t['net_pnl'] = round((t['exit_price'] - t['entry_price']) * qty - t['costs'], 2)
+        t['pnl_pct'] = t['net_pnl'] / (t['entry_price'] * qty + t['buy_cost']) * 100
+        trades.append(t)
+    return trades
+
+
+def account_metrics(values, initial):
+    if not values or not initial:
+        return {}
+    return {
+        "net_pnl": round(values[-1] - initial, 2),
+        "return_pct": round(100 * (values[-1] / initial - 1), 4),
+        "max_drawdown_pct": _max_drawdown([v / initial for v in values]),
+    }
+
+
 class PerformanceEngine:
     """从成交/平仓记录生成账户级报告。"""
 
@@ -161,26 +198,13 @@ class PerformanceEngine:
         )
 
     def from_ledger(self, conn, *, weight: float = 1.0 / 3.0, benchmark_pct: Optional[float] = None):
-        rows = conn.execute(
-            """
-            SELECT position_id, ts_code, entry_date, exit_date, entry_price, exit_price
-              FROM positions
-             WHERE status = 'closed' AND duplicate_of IS NULL
-               AND entry_price > 0 AND exit_price IS NOT NULL
-             ORDER BY exit_date
-            """
-        ).fetchall()
-        trades = []
-        for row in rows:
-            pnl = (float(row["exit_price"]) - float(row["entry_price"])) / float(row["entry_price"]) * 100
-            trades.append({
-                "position_id": row["position_id"],
-                "ts_code": row["ts_code"],
-                "entry_date": row["entry_date"],
-                "exit_date": row["exit_date"],
-                "pnl_pct": pnl,
-            })
-        return self.from_trades(trades, weight=weight, benchmark_pct=benchmark_pct)
+        # 兼容仅含导入记录的旧账本。新旧混存时默认隔离旧记录。
+        legacy_only = not conn.execute(
+            "SELECT 1 FROM positions WHERE legacy=0 AND strategy_id!='swing-legacy' LIMIT 1"
+        ).fetchone()
+        return self.from_ledger_by_strategy(
+            conn, weight=weight, benchmark_pct=benchmark_pct, include_legacy=legacy_only,
+        ).combined
 
     def from_trades_by_strategy(
         self,
@@ -206,31 +230,29 @@ class PerformanceEngine:
         *,
         weight: float = 1.0 / 3.0,
         benchmark_pct: Optional[float] = None,
+        include_legacy: bool = False,
+        initial_equity: Optional[float] = None,
     ) -> PortfolioPerformance:
-        rows = conn.execute(
-            """
-            SELECT p.position_id, p.ts_code, p.strategy_id, p.sleeve_id,
-                   p.entry_date, p.exit_date, p.entry_price, p.exit_price,
-                   COALESCE((SELECT SUM(f.fees + f.slippage) FROM fills f
-                              WHERE f.position_id = p.position_id), 0) AS costs
-              FROM positions p
-             WHERE p.status = 'closed' AND p.duplicate_of IS NULL
-               AND p.entry_price > 0 AND p.exit_price IS NOT NULL
-             ORDER BY p.exit_date
-            """
-        ).fetchall()
-        trades = []
-        for row in rows:
-            keys = set(row.keys())
-            pnl = (float(row["exit_price"]) - float(row["entry_price"])) / float(row["entry_price"]) * 100
-            trades.append({
-                "position_id": row["position_id"],
-                "ts_code": row["ts_code"],
-                "strategy_id": row["strategy_id"] if "strategy_id" in keys else "swing-legacy",
-                "sleeve_id": row["sleeve_id"] if "sleeve_id" in keys else "swing-legacy",
-                "entry_date": row["entry_date"],
-                "exit_date": row["exit_date"],
-                "pnl_pct": pnl,
-                "costs": float(row["costs"] or 0),
-            })
-        return self.from_trades_by_strategy(trades, weight=weight, benchmark_pct=benchmark_pct)
+        trades = ledger_trades(conn, include_legacy)
+        result = self.from_trades_by_strategy(trades, weight=weight, benchmark_pct=benchmark_pct)
+        if include_legacy:
+            return result
+        equity = list(conn.execute(
+            "SELECT equity,realized_pnl,unrealized_pnl FROM equity_snapshots ORDER BY snapshot_date"
+        ))
+        if equity and initial_equity is None:
+            initial_equity = equity[0][0] - (equity[0][1] or 0) - (equity[0][2] or 0)
+        series = {}
+        for date, sid, pnl, budget in conn.execute("SELECT * FROM strategy_pnl ORDER BY trade_date"):
+            series.setdefault(sid, (budget, []))[1].append(pnl)
+        for sid, (budget, profits) in series.items():
+            if sid not in result.by_strategy:
+                result.by_strategy[sid] = self.from_trades([])
+            result.by_strategy[sid].metrics.update(account_metrics([budget+x for x in profits], budget))
+        result.combined.metrics.update(account_metrics([r[0] for r in equity], initial_equity))
+        for sid, report in [(None, result.combined), *result.by_strategy.items()]:
+            amounts = [t["net_pnl"] for t in trades if sid is None or t["strategy_id"] == sid]
+            losses = -sum(v for v in amounts if v < 0)
+            report.metrics["profit_factor"] = round(sum(v for v in amounts if v > 0)/losses, 4) if losses else None
+            report.metrics["closed_net_pnl"] = round(sum(amounts), 2)
+        return result

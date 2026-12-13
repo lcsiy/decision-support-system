@@ -75,6 +75,7 @@ def record_fill(
     source: str = "manual",
     fill_time: Optional[str] = None,
     client_fill_id: Optional[str] = None,
+    commit: bool = True,
 ) -> Dict[str, Any]:
     order = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
     if order is None:
@@ -125,7 +126,8 @@ def record_fill(
         """,
         (status, float(fill_price), filled_after, filled_after, avg_px, now, order_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return {
         "order_id": order_id,
         "fill_id": fill_id,
@@ -153,6 +155,7 @@ def open_position(
     *,
     stop_price: Optional[float] = None,
     target_price: Optional[float] = None,
+    commit: bool = True,
     position_id: Optional[str] = None,
     strategy_id: str = "swing-legacy",
     sleeve_id: str = "swing-legacy",
@@ -177,7 +180,8 @@ def open_position(
             stop_price, target_price, float(entry_price), rule_version, now, now,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return pid
 
 
@@ -188,6 +192,7 @@ def close_position(
     exit_price: float,
     *,
     hold_days_trading: Optional[int] = None,
+    commit: bool = True,
 ) -> None:
     now = _now()
     conn.execute(
@@ -199,7 +204,8 @@ def close_position(
         """,
         (normalize_date(exit_date), float(exit_price), hold_days_trading, now, position_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def can_sell_position(

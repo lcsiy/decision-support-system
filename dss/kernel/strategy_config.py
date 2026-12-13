@@ -88,3 +88,21 @@ def validate_portfolio_config(
     ids = [c.strategy_id for c in configs]
     if len(ids) != len(set(ids)):
         raise StrategyConfigError("策略配置重复")
+
+
+@dataclass(frozen=True)
+class AllocationProfile:
+    """同一账户的各个策略共享组合风险上限。"""
+    trade_risk: float = 0.005
+    heat: float = 0.025
+    gross: float = 0.80
+    cash_buffer: float = 0.10
+
+
+def allocation_profile(registry) -> AllocationProfile:
+    profiles = {s.metadata.risk_profile.get("allocation", "standard") for s in registry.enabled()}
+    if not profiles or profiles == {"standard"}:
+        return AllocationProfile()
+    if profiles == {"active-short"}:
+        return AllocationProfile(trade_risk=0.008, heat=0.04, gross=1.0, cash_buffer=0.0)
+    raise StrategyConfigError("同一账户须使用一致、已定义的资金分配方案")

@@ -1,0 +1,86 @@
+{
+  "strategies": [
+    {
+      "strategy_id": "reversal-lowliq-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.reversal_lowliq:ReversalLowLiquidityStrategy",
+      "sleeve_id": "reversal-lowliq",
+      "frequency": "daily",
+      "enabled": true,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "trend-pullback-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.trend_pullback_v2:TrendPullbackV2",
+      "sleeve_id": "trend-pullback-v2",
+      "frequency": "daily",
+      "enabled": true,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "momentum-daily-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.momentum_v2:MomentumDailyV2",
+      "sleeve_id": "momentum-daily-v2",
+      "frequency": "daily",
+      "enabled": true,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "oversold-reversal-v2",
+      "version": "2.0.0",
+      "class_path": "dss.strategies.oversold_reversal_v2:OversoldReversalV2",
+      "sleeve_id": "oversold-v2",
+      "frequency": "daily",
+      "enabled": true,
+      "config": {
+        "max_per_day": 3,
+        "cooldown_days": 5
+      },
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "momentum-daily-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.momentum:MomentumDailyStrategy",
+      "sleeve_id": "momentum-daily",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "trend-pullback-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.trend_pullback:TrendPullbackStrategy",
+      "sleeve_id": "trend-pullback",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    },
+    {
+      "strategy_id": "oversold-reversal-v1",
+      "version": "1.0.0",
+      "class_path": "dss.strategies.oversold_reversal:OversoldReversalStrategy",
+      "sleeve_id": "oversold",
+      "frequency": "daily",
+      "enabled": false,
+      "config": {},
+      "universe_policy": {}
+    }
+  ]
+}

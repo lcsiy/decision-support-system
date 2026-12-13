@@ -23,7 +23,7 @@ from dss.risk_management import (
 
 @dataclass(frozen=True)
 class BacktestConfig:
-    initial_cash: float = 1_000_000.0
+    initial_cash: float = 100_000.0
     risk_per_trade_pct: float = 0.005
     max_position_pct: float = 0.10
     max_positions: int = 3
