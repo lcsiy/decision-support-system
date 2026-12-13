@@ -1,205 +1,208 @@
-# DSS · A 股多策略交易决策支持平台
+# DSS — A 股多策略交易决策支持平台（v13.0）
 
-**模块化单体 · 六边形架构（Ports & Adapters） · Python / SQLite**
+> **系统定位**　面向沪深主板的模块化单体（Modular Monolith），采用 **DDD 限界上下文 + 六边形架构（Ports & Adapters）**。支持独立 CLI 和 [OpenClaw Skill](SKILL.md) 两种入口，日常模拟与历史组合回放共享策略、资金分配、执行和风险规则。
+>
+> **运行边界**　当前以 10 万元初始资金运行短线模拟账户。交易日 14:30 生成交易参考，并按决策时的报价记录模拟成交。分钟采集独立运行。系统尚未接入券商，`live` 模式会抛出 `NotImplementedError`。
 
-DSS 用同一套交易规则完成盘中决策与历史组合回放。系统设计围绕一个可验证的目标展开。在持续交易的条件下，衡量扣除费用和滑点后的组合净收益，并能把每次权益变化追溯到当时的行情、策略配置、风控判断和模拟成交。
+---
 
-当前部署面向沪深主板 **1–5 个交易日**的短线轮动。初始模拟资金 **10 万元**，交易日 **14:30** 运行。系统输出人工交易参考并维护模拟账户，尚未接入券商。分钟采集独立运行，供分时研究和按时点查询使用。
+## 1. 系统架构
 
-[01 架构总览](#architecture) · [02 端口与设计模式](#design) · [03 交易时序](#execution) · [04 策略与组合](#strategy) · [05 账本与一致性](#ledger)<br>
-[06 行情与时间语义](#minutes) · [07 回放验证](#replay) · [08 部署运行](#start) · [09 扩展与测试](#development)
+### 1.1 六边形分层架构总览
 
-<a id="architecture"></a>
-## 1. 架构总览
+系统按业务职责划分限界上下文，用端口隔离交易规则与外部技术实现。以一笔买入为例，策略根据 `MarketSnapshot` 产生 `Signal`，组合分配器确定数量并形成 `OrderIntent`。通过风控后，订单服务调用 `BrokerPort` 提交委托。成交结果以 `Trade` 交给 `LedgerPort` 记录。策略无需知道报价从哪里来、账户存在哪里。
 
-### 1.1 六边形架构与依赖方向
+```mermaid
+flowchart TB
+    subgraph Driving["Driving Adapters · 入口与调度层"]
+        CLI["CLI 入口 (platform_cli / swing_cli)"]
+        Skill["OpenClaw Skill (SKILL.md)"]
+        Ops["组合回放 (replay_day)"]
+        Collector["分钟采集 (MinuteCollector)"]
+    end
 
-![DSS 六边形架构。左侧为日常模拟和连续回放，中间为应用用例、内核与领域模型，右侧为端口及其实现。](assets/architecture/hexagonal.svg)
+    subgraph Composition["Composition Root · 装配与守卫"]
+        Boot["平台装配器 (bootstrap.py)"]
+        Guard["模式与停机守卫 (TradingGuard)"]
+    end
 
-[打开架构图原图](assets/architecture/hexagonal.svg)
+    subgraph AppKernel["Application & Kernel · 应用编排层"]
+        UC["用例编排 (复核 / 分配 / 提交)"]
+        Kernel["交易内核 (TradingKernel)"]
+        RegimeSvc["市场状态与策略预算"]
+        Features["特征面板 (features)"]
+    end
 
-六边形表示交易核心的边界。**实线**表示调用或依赖，**虚线**从具体实现指向它满足的契约。图中右侧的箭头展示了依赖倒置。内核运行时会调用模拟经纪商，内核代码只需认识 `BrokerPort`。运行时消息的先后顺序见[交易时序](#execution)。
+    subgraph Strategies["Pluggable Strategies · 可插拔策略层"]
+        S1["size-switch-v1 · 风格轮动"]
+        S2["其他策略 · 复核与回放"]
+    end
 
-- **驱动端**负责选择交易日和运行场景。[日常 CLI](dss/platform_cli.py) 与[连续回放](dss/backtest/replay.py) 都调用 `run_platform_daily`。这个函数承担入口用例的职责，项目没有另设同名输入端口。
-- **应用与内核**负责协调。应用层复核持仓、分配预算、提交订单。内核遍历启用的策略，收集信号、拒绝原因与执行结果。
-- **领域层**定义交易对象和纯规则。行情来源、数据库路径和报告格式由外层决定。策略以领域对象交换数据，不持有数据库连接。
-- **装配边界**负责绑定实现。日常入口选定行情源和账本，[组合根](dss/bootstrap.py) 将这些对象注入内核。[分钟采集器](dss/interface_layer/minute_collector.py) 拥有独立入口和写入事务。
+    subgraph Core["Core Domain & Ports · 领域核心与端口"]
+        Domain["领域模型 (Signal / OrderIntent / Position / Trade)"]
+        Rules["领域规则 (RegimePolicy / RiskManager)"]
+        Ports["端口协议 (Strategy / MarketDataPort / BrokerPort / LedgerPort / ClockPort / CalendarPort)"]
+    end
 
-### 1.2 业务边界与模块所有权
+    subgraph Driven["Driven Adapters · 基础设施适配器"]
+        PMD["PlatformMarketDataAdapter"]
+        WMD["WarehouseMarketDataAdapter"]
+        LedgerAdp["SqliteLedgerAdapter (账本 v3)"]
+        SimBroker["SimBroker (模拟成交)"]
+        SysClock["SystemClock / TradeCalendar"]
+    end
 
-各模块在同一代码库中协作。表中的边界按业务决策和数据所有权划分，部署时无需为每个模块建立服务。
+    subgraph Infra["External & Storage · 数据源与持久化"]
+        Tushare["Tushare 批量 API"]
+        WhDB[("日线仓 market.db")]
+        LedgerDB[("交易账本 decisions.db")]
+        MinuteDB[("分钟库 minutes.db")]
+        Reports["日报与审计"]
+    end
 
-| 业务边界 | 主要模块 | 负责的判断或状态 | 交给下游的对象 |
-|---|---|---|---|
-| 行情与质量 | [data_layer](dss/data_layer/) · [行情适配器](dss/adapters/platform_market_data.py) | 证券范围、交易日历、报价覆盖、日线合成 | `MarketSnapshot` 或 `DataUnavailable` |
-| 特征与市场状态 | [features](dss/analysis_engine/features.py) · [regime_service](dss/application/regime_service.py) | 计算特征、指数趋势、市场宽度和策略级开仓条件 | 特征截面、`RegimeSnapshot`、`RegimeDecision` |
-| 策略与信号 | [strategies](dss/strategies/) · [registry](dss/kernel/registry.py) | 候选池、排序、信号冷却和退出条件 | `Signal`、`StrategyReview` |
-| 组合与风险 | [session](dss/application/session.py) · [use_cases](dss/application/use_cases.py) · [risk](dss/domain/risk.py) | 卖出后权益、策略预算、数量、集中度、风险上限 | `OrderIntent` 或 `Rejection` |
-| 执行与账本 | [order_service](dss/application/order_service.py) · [adapters](dss/adapters/) · [ledger](dss/ledger/) | 订单受理、模拟成交、费用、持仓和净值 | `Trade`、`Position`、账户快照 |
-| 回放与归因 | [backtest](dss/backtest/) · [performance](dss/performance/) | 隔离历史账户、归集策略净盈亏、重建权益曲线 | 按日、按策略、按组合的统计 |
-| 治理与运维 | [controls](dss/controls/) · [governance](dss/governance/) · [运维日报](scripts/generate_ops_report.py) | 全局停机、漏跑检测、数据缺口与执行异常 | 审计事件、告警和日报 |
+    CLI --> Boot
+    Skill --> CLI
+    Skill --> Collector
+    Ops --> CLI
+    CLI --> Guard
+    Boot --> AppKernel
+    Boot --> Driven
 
-### 1.3 架构约束与取舍
+    AppKernel --> Core
+    Strategies --> Core
+    Kernel --> Strategies
+    AppKernel -. "通过 Port 接口调用" .-> Ports
+    Driven -. "实现 Port 接口" .-> Ports
 
-| 设计选择 | 解决的问题 | 代价或适用边界 |
+    PMD --> Tushare
+    PMD --> WhDB
+    WMD --> WhDB
+    LedgerAdp --> LedgerDB
+    Collector --> Tushare
+    Collector --> MinuteDB
+    CLI --> Reports
+```
+
+图中实线表示驱动、装配与使用关系，虚线标明端口的调用与实现。**依赖倒置（DIP）** 体现在内核和适配器共同依赖由核心定义的契约。例如 [OrderService](dss/application/order_service.py) 依赖 [BrokerPort](dss/ports/broker.py)，[SimBroker](dss/adapters/sim_broker.py) 实现该协议，二者由 [bootstrap.py](dss/bootstrap.py) 装配。
+
+图中两条路径共用行情源。分钟采集由 OpenClaw 独立调度，写入 `minutes.db`，其发布与查询边界见第 4 节。**14:30 的交易决策独立请求即时行情**，不会等待该分钟的采集批次。
+
+### 1.2 依赖方向与自动化架构守卫
+
+[test_dependency_rules.py](tests/test_architecture/test_dependency_rules.py) 与 [test_anti_patterns.py](tests/test_architecture/test_anti_patterns.py) 使用 AST 检查导入边界，并检查策略中显式区分回测环境的分支。端口实现的行为由 [契约测试](tests/test_contracts/) 验证。
+
+| 层级 | 依赖与职责 | 约束 |
 |---|---|---|
-| 单进程同步交易会话 | 可以在一次 SQLite 事务中校验成交、持仓、净值和策略归因 | 事务期间其他账本写入需要等待。行情请求安排在开启交易事务之前 |
-| 一轮决策复用同一份快照 | 持仓复核与新增信号使用相同价格基准，避免第二次请求引入报价漂移 | 批量行情中每只股票仍有自己的报价时间 |
-| 独立的日线仓、分钟库和交易账本 | 高频采集、策略研究、账户写入分别使用各自的写锁和备份周期 | 三个文件之间没有跨库事务，复盘依赖决策快照和时间字段 |
-| 连续回放复用日常会话 | 同一套退出、定仓、费用和风控规则可以接受不同历史输入 | 日线回放只能验证日线口径，无法还原未留存的盘中价格 |
+| `dss/domain/` | 领域模型、市场状态与纯风险规则 | 只允许白名单中的 Python 标准库和领域内部模块，禁止依赖 pandas、行情 SDK 和 SQLite |
+| `dss/ports/` | 用 Python `Protocol` 定义策略、行情、账本、经纪商、时钟和日历等契约 | 接口使用领域对象传入或返回交易信息 |
+| `dss/application/` | 编排持仓复核、组合分配和订单提交 | 禁止直接导入 `dss.adapters`、`dss.ledger`、`tushare` 和 `sqlite3` |
+| `dss/strategies/` | 消费行情与组合视图，输出选股信号和持仓建议 | 禁止直接访问基础设施实现或引入 `if backtest`、`if is_backtest` 分支 |
+| `dss/adapters/` | 将 Tushare、SQLite 和模拟经纪商能力接入端口 | 由外层选择实现，行情适配器通过 `DataUnavailable` 报告关键数据缺失 |
 
-<a id="design"></a>
-## 2. 端口、装配与设计模式
+**装配边界**由 [platform_cli.py](dss/platform_cli.py) 与 [bootstrap.py](dss/bootstrap.py) 共同承担。前者选择行情源、协调卖出与账本事务，后者将依赖注入 `TradingKernel`。当前入口仍直接使用 `SqliteLedgerAdapter` 的事务操作和 `SimBroker.fill_at_quote`。真实券商接入还需要处理异步回报、部分成交、撤单及账户对账。
 
-### 2.1 端口契约
+### 1.3 限界上下文（Bounded Contexts）
 
-端口通过 Python `Protocol` 描述。实现满足方法和数据契约即可接入。下表区分内核实际需要的接口与外层编排使用的扩展操作。
+各上下文围绕自己负责的业务判断组织代码。策略上下文的“信号”、组合上下文的“委托意图”和账本上下文的“成交”分别有独立含义。交易次数和已实现盈亏以实际记录的成交为依据。
 
-| 契约 | 关键操作 | 当前绑定与调用方 |
+| 限界上下文 | 核心包路径 | 职责边界 |
 |---|---|---|
-| [MarketDataPort](dss/ports/market_data.py) | `snapshot`、`realtime_quotes`、`realtime_breadth`、`daily_history` | 日常入口用 `PlatformMarketDataAdapter` 构造快照，内核通过 `_StaticSnapshotAdapter.snapshot` 复用结果 |
-| [Strategy / StrategyRepository](dss/ports/strategy.py) | `build_universe`、`generate_signals`、`review_position`、`plan_exit`，以及 `get`、`enabled` | `StrategyRegistry` 注册策略。选股只遍历启用项，持仓复核按原策略 ID 查找 |
-| [BrokerPort](dss/ports/broker.py) | `submit`、`cancel`、`positions` | `OrderService` 提交意图。入口调用 [SimBroker](dss/adapters/sim_broker.py) 的 `fill_at_quote` 生成模拟成交 |
-| [LedgerPort](dss/ports/ledger.py) | `positions`、`equity`、`record_fill` | [SqliteLedgerAdapter](dss/adapters/sqlite_ledger.py) 提供基础账本操作，另有会话事务、预算恢复与审计扩展 |
-| [ClockPort](dss/ports/clock.py) · [CalendarPort](dss/ports/calendar.py) | 当前时间、前后交易日和开市判断 | `SystemClock` 与 `TradeCalendar` 提供内核时间依赖。持有期根据实际交易日序列计算 |
+| **Market Data & Quality** | [data_layer](dss/data_layer/) · [platform_market_data](dss/adapters/platform_market_data.py) | 确定当日在市证券范围，维护日线仓与分钟库，校验覆盖率和时间，向决策端提供 `MarketSnapshot` |
+| **Regime & Features** | [analysis_engine](dss/analysis_engine/) · [regime_service](dss/application/regime_service.py) | 根据指数与市场宽度生成 `RegimeSnapshot`，由策略级 `RegimePolicy` 决定是否允许开仓及市值上限 |
+| **Strategy & Signal** | [strategies](dss/strategies/) · [registry](dss/kernel/registry.py) | 定义候选池、信号额度、冷却期和退出条件，输出 `Signal` 与 `StrategyReview` |
+| **Portfolio & Risk** | [session](dss/application/session.py) · [use_cases](dss/application/use_cases.py) · [risk](dss/domain/risk.py) | 按卖出后权益分配策略预算，校验整手数量、成本、行业与相关性限制，输出 `OrderIntent` 或拒绝原因 |
+| **Execution & Ledger** | [adapters](dss/adapters/) · [ledger](dss/ledger/) | 受理委托、模拟成交、记录费用，维护持仓、现金、净值与决策快照 |
+| **Backtest & Validation** | [backtest](dss/backtest/) · [performance](dss/performance/) | 隔离历史账户、复用日常交易会话、比较持续交易与执行风险暂停时的组合收益 |
+| **Governance & Controls** | [controls](dss/controls/) · [governance](dss/governance/) · [ops](dss/ops/) | 模式与全局停机控制、审计、数据备份、漏跑与采集质量检查 |
 
-**当前解耦的范围。** [交易内核](dss/kernel/kernel.py) 面向端口运行，外层 `run_platform_daily` 仍直接使用 SQLite 连接、模拟成交扩展和文件报告。接入真实券商还要处理订单回报、部分成交、撤单和账户对账。仅替换 `BrokerPort` 无法完成这些工作。
+### 1.4 设计模式与实现位置
 
-### 2.2 装配过程与关键模式
-
-| 模式 | 代码落点 | 在本系统中的作用 |
+| 模式 | 实现 | 设计意图 |
 |---|---|---|
-| 组合根与依赖注入 | [build_platform](dss/bootstrap.py) | 根据运行模式装配行情、时钟、日历、账本、经纪商和风控。测试可以注入替身 |
-| 适配器（Adapter） | [PlatformMarketDataAdapter](dss/adapters/platform_market_data.py) · [WarehouseMarketDataAdapter](dss/adapters/warehouse_market_data.py) | 将外部报价和本地仓数据转换为统一领域对象，隔离字段格式与取数细节 |
-| 策略模式（Strategy） | [Strategy](dss/ports/strategy.py) · [RegimePolicy](dss/domain/regime.py) | 将“选哪只股票”和“市场状态允许承担多少风险”拆成两项可独立替换的规则 |
-| 注册表与配置驱动 | [StrategyRegistry](dss/kernel/registry.py) · [StrategyManifest](dss/kernel/config.py) | 根据类路径实例化，核对身份与风险配置，保存配置摘要用于复盘 |
-| 工作单元（Unit of Work） | [begin_cycle / finish_cycle](dss/adapters/sqlite_ledger.py) | 以一次交易会话为提交边界，统一写入成交、持仓、净值和决策快照 |
-| 发布与订阅（Observer） | [EventBus](dss/kernel/events.py) | 同步发布 `MarketSnapshotReady`、`StrategyFailed`、`OrdersPrepared`。进程结束后只能通过持久化记录追溯 |
+| 组合根与依赖注入 | [build_platform](dss/bootstrap.py) | 将行情、执行、账本和时间依赖集中装配，便于在测试中注入替身 |
+| 适配器（Adapter） | [MarketDataPort](dss/ports/market_data.py) · [行情适配器](dss/adapters/platform_market_data.py) | 外层构造统一快照，内核通过 `_StaticSnapshotAdapter` 复用该快照，避免同一轮交易二次取价 |
+| 策略与注册表（Strategy / Registry） | [Strategy](dss/ports/strategy.py) · [StrategyRegistry](dss/kernel/registry.py) | 通过清单绑定策略身份、版本与资金分组。选股遍历 `enabled()`，复核持仓则按原 `strategy_id` 查找 |
+| 工作单元（Unit of Work） | [SqliteLedgerAdapter](dss/adapters/sqlite_ledger.py) | `begin_cycle` 至 `finish_cycle` 之间的交易变更一起提交，提交前统一对账 |
+| 发布与订阅（Observer） | [EventBus](dss/kernel/events.py) | 在进程内同步发布 `MarketSnapshotReady`、`StrategyFailed`、`OrdersPrepared`，持久化审计由账本负责 |
 
-装配器同时构造 `TradingKernel` 和 `RunDailyCycle`。当前日常入口自行协调卖出、估值和写账，新增仓位交给 `TradingKernel.run_once`。调试每日交易应从 [run_platform_daily](dss/platform_cli.py) 进入，避免把另一套用例入口当成线上调用链。
+---
 
-### 2.3 运行场景与实现选择
+## 2. 每日执行主链路（盘中实时 vs 盘后本地仓）
 
-| 场景 | 快照来源 | 执行与持久化 |
-|---|---|---|
-| `paper` 日常模拟 | 本地历史数据与盘中实时合成，或已完成的当日日线 | 允许执行时由 `SimBroker` 模拟成交，写入统一账本 |
-| `off`、`shadow`、`--dry-run` | 与日常决策共用行情构建流程 | 日常入口使用观察路径，预演卖出与买入计划，不提交本轮成交 |
-| 历史单日补跑 | 指定历史日期，`--no-sync` 时只读已有行情 | 默认使用 `data/replays/YYYYMMDD/`，与日常账户隔离 |
-| 连续组合回放 | `PanelFeed` 逐日提供历史截面 | `replay_day` 调用模拟会话，每个方案使用独立的 `ledger.db` 和报告目录 |
-| 通用 `build_platform("backtest", …)` | 未显式注入时使用 `WarehouseMarketDataAdapter` | 调用方应显式提供独立账本。连续回放脚本已做路径隔离校验 |
-| `live` | 尚无券商适配器 | 平台拒绝执行并抛出 `NotImplementedError` |
-
-<a id="execution"></a>
-## 3. 交易会话与控制流
-
-### 3.1 盘中决策时序
-
-下图展示允许持久化的模拟会话。观察模式保留持仓复核和预算计算，跳过成交提交与账本写入。
+[run_platform_daily](dss/platform_cli.py) 负责一次完整的交易会话。**先卖后买**使新仓预算基于已确认的卖出回款和剩余持仓市值。**数据异常时限制新增风险**，同时保留有可靠价格和交易条件的持仓退出路径。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as 交易会话
-    participant M as 行情适配器
-    participant L as SQLite 账本
-    participant S as 持仓复核与策略
-    participant K as 交易内核
-    participant B as 模拟经纪商
-    C->>M: snapshot 交易日与决策时间
-    alt 已有完整日线
-        M->>M: 校验历史、指数与市场宽度
+    actor Trigger as CLI / OpenClaw
+    participant CLI as 交易会话
+    participant Guard as 模式守卫
+    participant MD as 行情适配器
+    participant Strat as 策略注册表
+    participant Kernel as 交易内核
+    participant Broker as 模拟经纪商
+    participant Ledger as SQLite 账本
+
+    Trigger->>CLI: run [--date YYYYMMDD] [--dry-run]
+    CLI->>Guard: 检查运行模式与全局停机开关
+    CLI->>MD: snapshot(trade_date, as_of)
+    alt 本地仓已有当日日线
+        MD->>MD: 核查指数、市场宽度与历史区间
     else 盘中尚无当日日线
-        M->>M: 校验实时报价并在内存合成当日行情
+        MD->>MD: 请求主板股票与上证指数 sh000001
+        MD->>MD: 校验日期和覆盖率，内存合成当日 Bar
     end
-    M-->>C: 快照或数据不可用原因
-    C->>L: begin_cycle，读取现金、持仓和历史信号
-    C->>S: 按原策略复核持仓
-    S-->>C: 持有或退出建议
-    opt 满足退出条件且允许成交
-        C->>B: 提交卖单并按报价模拟
-        B-->>C: 卖出成交
-        C->>L: 记录退出、净回款与费用
+    alt 行情不可用或日期不符
+        MD-->>CLI: DataUnavailable 或无效快照
+        CLI->>CLI: blocked_by_data，禁止新开仓
+    else 数据完整
+        MD-->>CLI: MarketSnapshot
     end
-    C->>C: 重估权益与预算，检查暂停状态
-    C->>K: 注入同一快照与卖出后的组合
-    K->>S: 遍历启用策略并生成信号
-    S-->>K: 候选与选股依据
-    alt 数据、市场状态或账户规则阻止开仓
-        K-->>C: 返回拒绝原因
-    else 允许开仓
-        K->>K: 分配预算、整手取整、成本与风险校验
-        K->>B: 通过 OrderService 提交获批意图
-        B-->>K: 受理结果
-        K-->>C: 已受理订单与失败明细
-        C->>B: 对已受理买单模拟成交
-        C->>L: 写入成交、持仓与决策
+    CLI->>Ledger: 读取持仓、现金与历史信号预算
+    CLI->>Strat: ReviewPositions 按持仓原策略复核
+    Strat-->>CLI: HOLD / STOP_LOSS / TARGET / TIME_STOP
+    opt 允许落账且卖出通过 T+1 与可交易性检查
+        CLI->>Broker: 提交卖单并模拟成交
+        CLI->>Ledger: 更新持仓，记录退出和费用
     end
-    C->>L: 核对权益和归因，保存快照并提交
-    C->>C: 写入决策报告
+    CLI->>CLI: 重估权益与策略预算，检查账户暂停
+    CLI->>Kernel: run_once 复用本轮行情与卖出后的组合
+    Kernel->>Strat: 遍历 enabled() 策略生成信号
+    Kernel->>Kernel: AllocateCapital 分配资金，RiskManager 复核
+    opt 允许落账且存在获批委托
+        Kernel->>Broker: OrderService 提交 OrderIntent
+        Broker-->>Kernel: 受理结果
+    end
+    Kernel-->>CLI: 信号、受理结果与拦截原因
+    opt paper 且非 dry-run 且全局停机未生效
+        CLI->>Broker: 仅对已受理的新买单模拟成交
+        CLI->>Ledger: 核对现金流和归因，提交净值与决策快照
+    end
+    CLI-->>Trigger: platform_daily_YYYYMMDD.md / .json
 ```
 
-### 3.2 数据失败与风险暂停
+- **时间与行情质量**　盘中按当日在市、实际请求的主板股票核算覆盖率，当日报价有效率低于 95% 时阻止新增仓位。上证指数单独请求 `sh000001`，避免与 `000001.SZ` 混淆。临时合成的当日行情只用于内存计算。
+- **持仓与风险**　持有期按交易日历计算。缺少报价时沿用上次估值并标记 `stale`，该股不模拟卖出，本轮停止开新仓。卖出受阻时保留持仓，未成交的卖单不释放现金。
+- **信号与成交**　单个策略产生信号时出错，内核记录 `StrategyFailed` 并继续处理其他策略。已生成但在资金分配阶段被拒绝的信号仍可能占用冷却额度。未受理的买单不会产生模拟成交。
+- **运行入口**　日常路径由入口协调持仓退出和净值核算，新增仓位交给 [TradingKernel.run_once](dss/kernel/kernel.py)。装配器还提供 `RunDailyCycle`，排查 14:30 的执行结果时应从 `run_platform_daily` 跟踪。
 
-| 触发条件 | 本轮处理 | 追溯依据 |
-|---|---|---|
-| 当日请求的主板股票中有效报价不足 95%，或关键指数、市场宽度不可用 | 记录行情错误，阻止新增仓位 | `blocked_by_data`、`data_error`、`DATA_UNAVAILABLE` |
-| 持仓缺失最新价格 | 用上次估值标记该持仓，跳过该股卖出，暂停本轮新开仓 | `open_positions[].stale`、`daily_marks` |
-| 当日买入、停牌、零成交量或触及系统的跌停限制 | 保留持仓，未成交卖单不释放现金 | `sell_t_plus_1`、`sell_tradability` |
-| 策略生成信号时抛出异常 | 内核记录失败并继续遍历其他启用策略。持仓复核异常另行阻断新开仓 | `failures`、`StrategyFailed` |
-| 账户连续净亏损或回撤触发暂停 | 仍处理符合条件的退出，暂停状态跨日保留，人工复核后恢复 | `risk_pause`、`risk_events` |
-| [全局停机开关](dss/controls/trading_guard.py) 生效 | 不提交本轮模拟交易，开关文件损坏时按停机处理 | `kill_switch_active`、`persisted` |
+---
 
-<a id="strategy"></a>
-## 4. 策略、组合与风险设计
+## 3. 策略清单与运行模式
 
-### 4.1 策略生命周期
+### 3.1 策略清单（[config/strategies.json](config/strategies.json)）
 
-[策略清单](config/strategies.json) 定义身份、类路径、版本、是否启用和预算参数。`strategy_id` 标识规则归属，`sleeve_id` 标识账户内的资金分组。各组共享账户现金和组合风险限额，单独统计预算及盈亏。
+| Strategy ID | Sleeve | 状态 | 持仓周期 | 资金权重 | Regime Policy | 每日上限 / 冷却 | 核心逻辑 |
+|---|---|---|---|---:|---|---|---|
+| `size-switch-v1` | `size-switch-v1` | 模拟启用 | 1–5 日 | 100% | `rotation-v1` | 1 / 5 日 | 主板小市值，风格走弱转大盘低波 |
 
-1. **装载**。入口按 `class_path` 实例化，合并策略元数据与清单参数，检查版本、资金权重和风险上限，生成 `config_hash`。该摘要覆盖策略清单，复现实验还需保留代码版本和行情区间。
-2. **恢复**。从 `session_signals` 恢复当日额度和冷却期。信号即使在分配阶段被拒绝，也可能占用信号预算。统计交易次数应使用成交记录。
-3. **复核**。根据已有持仓的 `strategy_id` 取回原策略，调用 `review_position`。持有天数按交易日历计算，漏跑的交易日也计入。
-4. **选股**。内核仅向 `enabled()` 返回的策略请求新信号。停用策略时保留其注册信息，直至该策略的存量持仓全部退出。
+`active-short` 将 10 万元全部纳入预算，按最新权益复投，无固定现金预留。每笔计划止损风险上限为权益的 0.8%，单股市值最多 20%，当前策略最多 3 只。建仓时通常最多用 60%，下行市场策略市值上限为 55%。组合总计划止损风险最多 4%。停牌、跳空与成交费用会影响实际损失。整手取整后估算含滑点的往返成本，超过 0.30% 不开仓。旧策略停止产生新信号后仍可按原规则复核存量持仓。
 
-### 4.2 当前生效策略
+[SizeSwitch](dss/strategies/short_rotation.py) 在主板上市至少 180 天、20 日均成交额至少 2,000 万元且满足交易条件的股票中，用市值最小的 300 只观察小盘股走势。若这组股票的 20 日收益中位数不高于 −5% 且 5 日收益中位数为负，策略转向大市值、低相对波动股票。其他时间优先选小市值股票。最终候选还需满足当日涨跌幅绝对值小于 5%、量比小于 1.5 等要求。
 
-当前仅启用 [`size-switch-v1`](dss/strategies/short_rotation.py)。它从满足上市时间、流动性和行情质量条件的主板股票中选股。正常时偏向小市值。策略用合格池中市值最小的 300 只股票观察小盘股走势。当这组股票近 20 日收益率中位数不高于 −5%，且近 5 日收益率中位数仍为负时，转向大市值、低波动股票。
+[RotationRegimePolicy](dss/domain/regime.py) 独立判断是否允许开仓及策略市值上限。持仓从 T+1 起在决策时点检查 4% 止损、6% 止盈和持有满 5 个交易日的时间退出，无法卖出时顺延。分钟采集不会触发止损。
 
-[市场状态规则](dss/domain/regime.py) 另行限制新开仓。下行市场的策略市值上限为预算的 55%，上涨或震荡市场为 90%。数据不完整或市场急跌时暂停开仓。
-
-### 4.3 从信号到可执行数量
-
-```mermaid
-flowchart LR
-    S["Signal<br/>候选标的"] --> A{"允许开仓？"}
-    A -->|允许| B["定仓与取整<br/>资金和风险校验"]
-    B -->|通过| I["OrderIntent<br/>委托意图"]
-    I -->|受理| F["Trade<br/>模拟成交"]
-    A -->|暂停| X["记录拒绝原因"]
-    B -->|超限| X
-    I -->|拒单| X
-    classDef rejected fill:#fff1e6,stroke:#b76023,color:#743811
-    classDef accepted fill:#e4f6ef,stroke:#16826d,color:#095a49
-    class X rejected
-    class F accepted
-```
-
-[资金分配器](dss/application/use_cases.py) 先检查同股、行业及持仓相关性，再按风险预算和止损距离计算数量，按 100 股向下取整后复核往返成本。前一个获批意图会预占现金、仓位和行业额度，后续候选继续使用剩余额度。[领域风控](dss/domain/risk.py) 在提交前再次检查单股占比、账户敞口和现金余量。
-
-| 决策项 | 当前规则 |
-|---|---|
-| 开仓频率 | 每日最多产生 1 个新信号，同一股票有 5 个交易日冷却期 |
-| 资金分配 | 按账户权益计算，策略预算权重 100%，无固定现金预留，最多持有 3 只 |
-| 仓位约束 | 单股上限 20%，单笔计划风险 0.8%，组合计划风险上限 4% |
-| 交易成本 | 先按整手数量估算往返佣金、印花税、过户费和滑点，超过成交额的 0.30% 则放弃开仓 |
-| 退出条件 | 遵守 T+1，复核时检查 4% 止损、6% 止盈及持有满 5 个交易日的时间退出 |
-| 账户暂停 | 连续 5 笔净亏损或权益回撤达到 10% 后暂停新开仓，继续复核已有持仓 |
-
-以 10 万元权益为例，单笔计划风险为 800 元。按 4% 止损距离计算，对应约 2 万元仓位，恰好达到单股上限。三只股票按上限建仓约占 6 万元，实际还受可用现金、股价、整手取整和市场状态影响。
-
-**止损在运行时检查。** 每分钟采集行情不会触发卖出。盘中价格越过阈值后回升、停牌或跳空，都可能让实际结果偏离计划。
-
-### 4.4 成本模型与计算示例
+**成本模型与计算示例**
 
 [FeeModel](dss/ledger/fees.py) 默认参数为双边佣金各 0.025%（每笔最低 5 元）、卖出印花税 0.05%、双边过户费各 0.001%、单边滑点 5 个基点。下表按买卖同价计算，展示最低佣金如何影响小额交易。参数是模拟模型的假设。
 
@@ -210,130 +213,84 @@ flowchart LR
 
 配置中的 `risk_per_trade_pct=0.008` 是比例，表示 0.8%。`max_round_trip_pct=0.30` 使用百分点，表示 0.30%。成交价取决策报价，滑点单独计入成本。统计净收益时只扣一次。
 
-<a id="ledger"></a>
-## 5. 账本、事务与一致性
+### 3.2 运行模式矩阵
 
-### 5.1 交易记录的关联
+| 运行场景 | 行情源 | 执行行为 | SQLite v3 账本写入 |
+|---|---|---|---|
+| `off` / `shadow` | `PlatformMarketDataAdapter` | 日常入口预演交易计划并出报告 | 不提交本轮成交 |
+| `paper` | `PlatformMarketDataAdapter` | 按决策报价模拟成交，单独核算费用与滑点 | 默认写入 `data/decisions.db` |
+| `--dry-run` | 沿用所选行情源 | 可更新行情缓存并生成报告 | 不提交本轮成交 |
+| 历史组合回放 | `PanelFeed` | `replay_day` 调用日常模拟会话 | 每个场景独立使用 `ledger.db` |
+| 通用回测装配 | `WarehouseMarketDataAdapter` | `build_platform("backtest", …)` 默认从日线仓读取 | 调用方提供独立账本 |
+| `live` | — | 尚未接入券商，抛出 `NotImplementedError` | 禁止真实下单 |
 
-[SQLite v3 表结构](dss/ledger/schema.py) 将持仓、委托和成交分开记录。下图只画交易相关表及主要关联列，省略审计列。持仓的开仓单和退出单可以通过同一个 `position_id` 追溯。
+`.env.example` 选择 `paper`，未设置 `TRADING_MODE` 时 [Config](dss/config.py) 回退到 `off`。历史组合回放和通用回测通过专用入口启动。日常 CLI 的 `--mode` 仅接受 `off`、`shadow`、`paper`。
 
-```mermaid
-erDiagram
-    direction LR
-    positions |o--o{ orders : "委托"
-    orders ||--o{ fills : "成交"
-    positions {
-        TEXT position_id PK
-        TEXT strategy_id
-        TEXT sleeve_id
-        TEXT ts_code
-        TEXT status
-        INTEGER quantity
-    }
-    orders {
-        TEXT order_id PK
-        TEXT position_id FK
-        TEXT client_order_id
-        TEXT side
-        INTEGER order_qty
-        TEXT status
-    }
-    fills {
-        TEXT fill_id PK
-        TEXT order_id FK
-        TEXT position_id FK
-        REAL fill_price
-        INTEGER fill_qty
-        REAL fees
-        REAL slippage
-    }
+### 3.3 持续交易回测
+
+```bash
+.venv/bin/python scripts/compare_active_short.py --windows dev extended holdout
+.venv/bin/python scripts/compare_active_short.py --windows dev extended --research
 ```
 
-| 需要回答的问题 | 数据来源 | 记录粒度 |
+[对照脚本](scripts/compare_active_short.py) 将每个方案的结果写入独立目录，并汇总到 `summary.csv`、`daily.csv` 和 `positions.csv`。
+
+`dev` 从 2022-05-05 到 2026-12-04，`extended` 从 2021 年初至 2022-05-04，均用于开发。`holdout` 为 2020 年历史留出期。每段用 10 万元独立启动，段内跨年结转。行情仓需覆盖各段及至少 120 个自然日预热期。各场景均用独立账本，输出清单、净值、逐笔归因及汇总。
+
+`old` 是上一版，`sized` 仅调整其资金配置，`switch` 为当前版本。以上持续交易场景仅记录账户暂停信号。`_tax` 按交易日调整卖出印花税和过户费，同时影响开仓成本过滤。`_pause` 执行日常暂停规则且无人恢复，不能将持续交易的收益当作无人值守的结果。`--research` 还会在开发数据上重放第一轮双策略 `new`、只运行小市值的 `core` 和 `full`、回撤配小市值的 `pair`。更早的策略比较保留在 `scripts/compare_short_term.py`。
+
+连续回放使用本地日线，按相同区间和初始资金对照扣费后收益、胜率、最大回撤、成交次数与平均仓位。比较 `switch` 与 `switch_pause` 可以观察账户暂停对结果的影响。2020 年留出区间早于开发期，后续仍需进行前向验证。日线回放无法还原历史 14:30 的实际报价。
+
+---
+
+## 4. 数据与持久化架构
+
+### 4.1 存储边界
+
+日线仓、分钟库与交易账本分别管理自己的写入事务。单独存放分钟行情可以避免采集器与 14:30 决策争用同一数据库的写锁。**同一模拟账户的资金、持仓、成交与净值始终保存在统一账本中**，本金不参与文件命名。
+
+| 数据库 | 默认路径 | 职责与主要数据 |
 |---|---|---|
-| 使用了哪些行情与参数？ | `data_snapshots`、`decisions` | 会话时点与单项决策。日常快照还保存行情、特征和策略判断 |
-| 为什么某只股票仍在冷却？ | `session_signals` | 交易日 × 策略 × 股票 |
-| 持仓如何估值，是否缺价？ | `daily_marks` | 交易日 × 持仓，含 `stale` 标记 |
-| 收益来自哪套策略？ | `strategy_pnl`、`equity_snapshots` | 策略每日净盈亏与账户每日净值 |
-| 何时暂停、何时恢复？ | `risk_events` | 每次状态变更、原因、权益及对应成交边界 |
+| 行情本地仓 | `data/warehouse/market.db` | [TushareBatchClient](dss/data_layer/batch_client.py) 按日期批量同步 `daily`、`index_daily`、`daily_basic`、`stock_basic`、`stock_st`、`breadth`、`trade_cal` 等，供特征计算与历史回放使用 |
+| 分钟行情库 | `data/minute_data/minutes.db` | [MinuteStore](dss/data_layer/minute_store.py) 分开保存报价快照、股票标准分钟线和采集质量记录 |
+| 交易账本 v3 | `data/decisions.db` | [SqliteLedgerAdapter](dss/adapters/sqlite_ledger.py) 管理日常账户、订单、成交、持仓、净值与决策快照 |
 
-### 5.2 提交边界与幂等性
+### 4.2 账本模型与事务一致性
 
-[账本适配器](dss/adapters/sqlite_ledger.py) 通过 `BEGIN IMMEDIATE` 开启交易会话。写入前检查配置本金与历史净值是否一致，拒绝向已有后续净值的账户倒插交易。提交前执行两项对账，允许的绝对误差均为 **0.02 元**。
+[账本结构](dss/ledger/schema.py) 通过 `position_id` 串联持仓与委托，通过 `order_id` 串联委托与成交。`strategy_id` 记录策略归属，`sleeve_id` 记录同一账户内的资金分组。
+
+| 记录 | 核查问题 |
+|---|---|
+| `positions`、`orders`、`fills` | 哪笔委托产生了成交，如何改变持仓，扣除了多少费用与滑点？ |
+| `decisions`、`data_snapshots` | 当时看到了哪些行情、策略参数和判断依据？ |
+| `session_signals`、`risk_events` | 为什么标的仍在冷却，账户何时暂停或恢复？ |
+| `daily_marks`、`strategy_pnl`、`equity_snapshots` | 持仓如何估值，各策略的净盈亏能否解释账户权益变化？ |
+
+允许落账时，`begin_cycle` 通过 `BEGIN IMMEDIATE` 开启事务并核对历史本金。入口拒绝向已有后续净值的账户倒插交易。提交前校验下列两项恒等式，每项允许的绝对误差为 0.02 元。
 
 ```text
 现金 + 持仓市值 = 初始本金 + 累计已实现净盈亏 + 当前未实现净盈亏
 账户权益 − 初始本金 = 各策略净盈亏之和
 ```
 
-- **会话内去重**。[OrderService](dss/application/order_service.py) 按 `idempotency_key` 或 `intent_id` 识别重复提交。未受理和已撤销的订单无法生成模拟成交。
-- **跨进程去重**。适配器检查 `fill_id`，数据库对非空 `client_order_id` 建唯一索引，并约束同一股票、策略、资金分组只能有一条未平仓记录。组合层另行控制跨策略同股持仓。
-- **异常恢复**。提交前失败会随连接关闭回滚未提交的交易变更。报告文件在 `finish_cycle` 之后写入，因此报告写入失败时账本可能已经提交。排障时先查净值和成交，再决定是否补跑。
+- **幂等性**　订单服务按幂等键去重，账本检查 `fill_id`，数据库对非空 `client_order_id` 和未平仓的 `(ts_code, strategy_id, sleeve_id)` 分别设置唯一索引。
+- **异常恢复**　提交前出错，连接关闭时回滚未提交的交易变更。报告在 `finish_cycle` 之后写入。报告缺失时先核查当日净值与成交，再决定是否补跑。
+- **历史隔离**　迁入的旧追踪池记录标记为 `legacy=1`，与当前模拟账户的持仓及绩效分开。单日历史补跑和连续回放分别使用隔离的账本与报告目录。
 
-幂等保护针对同一笔委托和成交。再次运行可能读取更新后的价格并产生新的判断。盘后排查 14:30 的决策应优先查看原始快照和报告。
+### 4.3 分钟行情留存与时点查询
 
-<a id="minutes"></a>
-## 6. 行情架构与时间语义
+OpenClaw 在 09:30 和 13:00 启动，按北京时间每分钟约第 8 秒采样，覆盖 09:30–11:30、13:00–15:00。场次开始时读取交易日历和沪深在市主板清单，含 ST 和停牌股。清单请求失败时降级到本地日线仓并告警。指数单独取价，覆盖上证指数、深证成指、上证50、沪深300、中证500、中证1000、创业板指。
 
-### 6.1 数据流与存储边界
+数据写入 `data/minute_data/minutes.db`（可配置 `MINUTE_DATA_DIR`），SQLite WAL 支持盘中并发读取。精确决策报价仍查交易账本。14:30 策略继续独立取实时价。
 
-```mermaid
-flowchart TB
-    T["Tushare"] -->|历史同步| W[("market.db")]
-    T -->|盘中取价| A["PlatformMarketDataAdapter"]
-    W --> A
-    W --> P["PanelFeed 历史截面"]
-    T -->|快照和股票分钟线| M["MinuteCollector"]
-    M --> Q[("minutes.db")]
-    A --> D["日常决策"]
-    P --> R["连续组合回放"]
-    D --> L[("decisions.db")]
-    R --> H[("独立 ledger.db")]
-    Q --> F["按 as_of 查询与分时研究"]
-    Q --> O["覆盖率检查与运维日报"]
-    L --> O
-    classDef store fill:#e6f1ff,stroke:#3566a3,color:#173f72
-    class W,Q,L,H store
-```
-
-| 默认路径 | 内容 | 用途 |
+| 表 | 每日计划 | 数据语义 |
 |---|---|---|
-| `data/warehouse/market.db` | 日线、指数、交易日历、股票基础信息与市场宽度 | 生成特征、历史回放 |
-| `data/minute_data/minutes.db` | 全主板实时快照、股票标准分钟线、批次状态和耗时 | 盘中查询、分时研究、采集质量核对 |
-| `data/decisions.db` | 模拟成交、费用、持仓、净值、风险事件和决策快照 | 延续账户状态、核算净收益 |
-| `data/reports/`、`data/audit/` | 日报、覆盖率报告和告警 | 运行核查和故障定位 |
+| `minute_quotes` | 242 轮 | 每 500 只股票一批，指数独立一批。最新价、买一卖一、日内开高低、昨收、当日累计量额和行情时间。缺失或失效的报价保留状态 |
+| `stock_bars` | 240 轮 | `rt_min` 每轮一次批量请求。09:31 和 13:01 开始，按分钟结束时间存 OHLC、当分钟量额。保留零成交记录，策略应另行判断可交易性 |
+| `minute_batches`、`minute_runtime` | 每轮 | 股票池来源、应收、实收、有效数量、异常原因、整轮耗时和请求数 |
+| `minute_imports` | 迁移时 | 已导入文件、SHA-256 和行数，防止重复导入 |
 
-### 6.2 日常行情路径
-
-[行情适配器](dss/adapters/platform_market_data.py) 先检查历史数据。当目标交易日已有日线时，要求当日上证指数和市场宽度也可用。盘中尚无当日日线时，实时请求当日在市的主板标的，按请求范围核算有效报价覆盖率。指数使用独立的 `sh000001` 请求，避免与 `000001.SZ` 混淆。
-
-当日合成行情只参与内存中的特征计算。历史参考数据可沿用已完成交易日的记录，关键实时报价不可用时禁止用昨收替代。**14:30 决策独立取价**，不会等待分钟采集器发布 14:30 的批次。
-
-### 6.3 分钟采集与发布
-
-每场启动时先检查交易日历，再刷新沪深在市主板清单，包含 ST 和停牌股。清单接口失败时可降级使用本地仓。指数单独请求，覆盖上证指数、深证成指、上证 50、沪深 300、中证 500、中证 1000 和创业板指。
-
-| | 实时快照 `minute_quotes` | 股票分钟线 `stock_bars` |
-|---|---|---|
-| 时间 | 09:30–11:30、13:00–15:00，计划每天 242 轮 | 09:31–11:30、13:01–15:00，计划每天 240 轮 |
-| 请求方式 | 股票每批最多 500 只，指数独立一批 | 每轮一次 `rt_min` 批量请求 |
-| 字段含义 | 最新价、买卖报价、日内高低价、当日累计成交量额 | 每分钟开高低收、该分钟成交量额 |
-| 使用限制 | 缺失、过时、无价或无量的记录保留状态 | 零成交记录仍可存在，指数暂时只有快照 |
-
-采集器约在每分钟第 8 秒开始请求。快照缺失、日期错误或字段非法时按缺口重试一次。标准线允许接收上一分钟的延迟数据。更早的缺口保留告警，不用后来价格补齐。
-
-[MinuteStore](dss/data_layer/minute_store.py) 使用 SQLite WAL。每轮的 `minute_quotes` 与 `minute_batches` 在同一事务内发布。随后单独请求并写入 `stock_bars`，最后将请求数、整轮耗时和错误写入 `minute_runtime`。这允许股票分钟线接口故障时继续读取已发布快照。检查完整性时要分别核对两类数据。
-
-| 时间字段 | 含义 | 例子 |
-|---|---|---|
-| `day`、`slot` | 交易日和计划采样分钟，标准线按分钟结束时间标记 | 14:30 |
-| `timestamp` | 数据源返回的个股报价时间 | 14:30:06 |
-| `available_at` | 本地记录的批次或标准线入库时间，在写入事务中生成 | 14:30:10 |
-| `as_of` | 研究或决策允许看到的数据截止时间 | 截止 14:30:00 时应排除上面的报价 |
-
-### 6.4 按当时可见的数据查询
-
-例如回放 14:30:00 的决策，14:30:08 才开始采集的那批快照不能参与计算。以下示例在已完成采集的交易日执行，使用北京时间。没有满足覆盖率要求的已发布批次时，`cross_section` 会抛出 `ValueError`。
+按时点查询分钟数据时，传入实际决策时刻 `as_of`，按北京时间筛选。14:30:00 尚未发布的 14:30 数据不能提前用于决策。快照截面默认要求 100% 有效，示例允许少量停牌，覆盖不足时抛出异常。标准线可能延迟或缺失，调用方需检查行数、连续性和成交量。旧 CSV 和决策补录没有可核验的整批发布时间，仅供非严格研究。指数目前只有快照，不能据此推算分钟内高低价。
 
 ```python
 from datetime import datetime
@@ -341,158 +298,223 @@ from dss.config import Config
 from dss.data_layer.minute_store import MinuteStore
 
 store = MinuteStore(Config.MINUTE_DATA_DIR)
-cutoff = datetime.now().replace(hour=14, minute=30, second=0, microsecond=0)
-day = cutoff.strftime("%Y%m%d")
-quotes = store.cross_section(day, "14:29", as_of=cutoff, min_coverage=0.98)
-index = store.series(day, "000300.SH", as_of=cutoff)
-bars = store.bars(day, code="600036.SH", as_of=cutoff)
+now = datetime.now().replace(hour=14, minute=30, second=0, microsecond=0)
+day = now.strftime("%Y%m%d")
+quotes = store.cross_section(day, "14:29", as_of=now, min_coverage=0.98)
+history = store.series(day, "000300.SH", as_of=now)
+bars = store.bars(day, code="600036.SH", as_of=now)
+market = store.bars(day, slot="14:29", as_of=now)
 ```
 
-截面默认要求 100% 有效报价，示例允许少量停牌。分钟线需另查连续性和成交量。历史 CSV 与补录的决策报价缺少可靠的整批发布时间，严格时点查询会排除这些记录。
+OpenClaw 场次汇总和运维日报检查缺轮、异常批次、指数异常、股票分钟线不足及超时。日志位于 `data/logs/minute_{morning,afternoon}_YYYYMMDD.log`。报价缺失、字段非法或日期错误时按缺口重试一次。标准线接受当前或上一已结束分钟，按首次记录去重。更早缺口保留告警，不用后续价格填补。
 
-<a id="replay"></a>
-## 7. 历史回放与策略验证
+[分钟采集器](dss/interface_layer/minute_collector.py) 先将报价与批次状态写入同一事务，再独立发布股票分钟线，最后记录整轮耗时。快照发布成功时，标准分钟线仍可能延迟或缺失。每场应分别核对 121 轮快照和 120 个标准线时点。
 
-当前连续组合回放使用本地**日线**，复用持仓复核、资金分配、费用和风险判断。它能检验策略在相同历史区间的相对表现，不能精确重现历史 14:30 的价格。分钟库提供后续分时验证所需的数据。
+---
 
-```bash
-# 单日排查，显式指定本地仓已有的历史日期
-.venv/bin/python -m dss.platform_cli run --date 20261208 --no-sync --dry-run
+## 5. 仓库目录结构
 
-# 连续回放，用相同的 10 万元初始资金比较多个方案
-.venv/bin/python scripts/compare_active_short.py --windows dev extended --out data/replays/comparison-01
+下列目录树列出交易主链路、数据采集与策略研究的主要文件。`data/` 为运行时目录，`docs/` 为本地内部资料，两者均由 `.gitignore` 排除。
+
+```text
+decision-support-system/
+├── config/
+│   ├── strategies.json              # 日常生效的策略清单、开关与资金配置
+│   ├── strategies_active.json       # 主动短线双策略对照
+│   ├── strategies_short_v1.json     # 上一版短线组合基准
+│   ├── strategies_rotation.json     # 轮动研究配置
+│   └── strategies_p0.json           # 早期基准与回归测试配置
+├── dss/
+│   ├── platform_cli.py              # 平台统一入口与交易会话 run_platform_daily
+│   ├── swing_cli.py                 # 短线 CLI，默认路由到 platform_cli
+│   ├── bootstrap.py                 # 组合根，装配内核、用例及端口实现
+│   ├── config.py                    # 环境变量、账户与运行目录
+│   ├── domain/                      # 纯领域模型、组合、市场状态、风险与停机规则
+│   ├── ports/                       # 行情、策略、经纪商、账本、日历、时钟等协议
+│   ├── application/
+│   │   ├── use_cases.py             # ReviewPositions、AllocateCapital 等用例
+│   │   ├── session.py               # 交易日持有期、卖出后估值与策略预算
+│   │   ├── regime_service.py        # 市场状态快照与策略级决策
+│   │   └── order_service.py         # 订单幂等提交与受理结果
+│   ├── kernel/                      # TradingKernel、注册表、事件总线与清单校验
+│   ├── adapters/
+│   │   ├── platform_market_data.py  # 日常行情、历史同步与盘中实时合成
+│   │   ├── warehouse_market_data.py # 本地日线仓行情适配器
+│   │   ├── sim_broker.py            # 模拟委托与报价成交
+│   │   └── sqlite_ledger.py         # 账本适配器、会话事务与风险事件
+│   ├── strategies/
+│   │   ├── short_rotation.py        # SizeSwitch 与轮动对照策略
+│   │   ├── common.py                # 主板范围与候选过滤
+│   │   └── edge.py                  # 信号预算、冷却与成本估算
+│   ├── data_layer/
+│   │   ├── batch_client.py          # Tushare 批量取数与缓存
+│   │   ├── warehouse.py             # 日线行情仓
+│   │   ├── minute_feed.py           # 股票池、指数、批量报价与标准分钟线
+│   │   ├── minute_store.py          # 分钟库事务、时点查询、覆盖检查与备份
+│   │   └── minute_data_repo.py      # 分钟数据访问与旧 CSV 兼容读取
+│   ├── analysis_engine/             # 特征面板与市场状态分类
+│   ├── risk_management/             # 风险定仓与账户暂停规则
+│   ├── ledger/                      # SQLite v3 表结构、费用模型、执行与历史导入
+│   ├── backtest/
+│   │   ├── prepare.py               # 日线面板和市场状态预计算
+│   │   ├── replay.py                # PanelFeed 与日常交易会话的连续回放
+│   │   ├── strategy_backtest.py     # 单策略回测
+│   │   └── walk_forward.py          # 滚动窗口验证
+│   ├── performance/                 # 分策略与组合绩效归因
+│   ├── controls/                    # 运行模式与全局停机开关
+│   ├── governance/                  # 审计、监控与运维告警
+│   ├── ops/                         # 备份与运维支持
+│   ├── interface_layer/
+│   │   ├── minute_collector.py      # 上午场、下午场分钟采集入口
+│   │   └── tail_analysis.py         # 独立尾盘分析入口
+│   ├── decision_core/               # 旧版追踪池与尾盘预筛选
+│   ├── optimization_engine/         # 尾盘推荐反馈与验证
+│   └── llm_analyst/                 # 旧链路和专项研究的可选增强模块
+├── scripts/
+│   ├── compare_active_short.py      # 新旧组合、资金配置、成本和暂停规则对照
+│   ├── replay_portfolio.py          # 跨交易日连续回放
+│   ├── summarize_replay.py          # 组合、每日净值与持仓归因汇总
+│   ├── probe_minute_feed.py         # 隔离临时库的真实接口测速
+│   ├── migrate_minutes.py           # 历史 CSV 迁移与分钟库在线备份
+│   ├── minute_coverage_report.py    # 全市场批次及持仓、信号的分钟覆盖
+│   └── generate_ops_report.py       # 盘后行情同步与运维日报
+├── tests/
+│   ├── test_architecture/           # AST 依赖规则、入口与反模式检查
+│   ├── test_contracts/              # 策略和适配器契约
+│   ├── test_application/            # 交易会话与组合回归
+│   ├── test_data/                   # 日线仓、分钟采集、可见时间与迁移
+│   ├── test_strategies/             # 策略行为与边界条件
+│   ├── test_ledger/                 # 账本迁移、幂等与交易限制
+│   └── test_backtest/               # 回测与数据泄漏检查
+├── data/                            # 本地生成，不随 Git 发布
+│   ├── warehouse/market.db          # 日线行情仓
+│   ├── minute_data/minutes.db       # 分钟快照与标准分钟线
+│   ├── decisions.db                 # 统一模拟交易账本
+│   ├── replays/                     # 历史补跑隔离目录
+│   ├── reports/                     # 交易报告、覆盖率与运维日报
+│   └── audit/                       # 决策审计与异常告警
+├── docs/                            # 本地 ADR 与运维资料
+├── openspec/
+│   ├── specs/                       # OpenSpec 主规范
+│   └── changes/archive/             # 已归档变更提案与设计文档
+├── SKILL.md                         # OpenClaw Skill 接入与运行说明
+├── pyproject.toml                   # 包元数据、依赖与命令入口
+└── .env.example                     # 环境变量模板
 ```
 
-单日历史补跑默认隔离到 `data/replays/YYYYMMDD/`。连续对照要求输出目录为空，且日线仓覆盖测试区间和预热期。查看生成的 `summary.csv`、`daily.csv` 和 `positions.csv`。
+---
 
-| 对照组 | 回答的问题 |
-|---|---|
-| `old` 与 `sized` | 保留原选股规则，调整资金分配后有何变化？ |
-| `switch` 与 `switch_pause` | 当前策略持续交易和执行账户暂停规则时，结果相差多少？ |
-| `switch_tax` | 使用历史费率后，收益对成本有多敏感？ |
+## 6. 快速开始与常用命令
 
-基础对照组只记录暂停信号，仍继续模拟交易。**评估当前日常规则时看 `switch_pause`**，同时看 `switch` 的持续交易表现。比较扣费后净收益、最大回撤、胜率、交易次数和平均仓位，避免把长期空仓产生的低回撤误读为策略改善。
-
-[对照脚本](scripts/compare_active_short.py) 固定了开发期（2022-05-05 至 2026-12-04）、扩展期（2021-01-01 至 2022-05-04）和历史留出期（2020 年）。用独立输出目录运行 `--windows holdout`。留出期早于开发期，后续仍需用冻结策略之后的交易日做前向验证。
-
-<a id="start"></a>
-## 8. 部署与运行
-
-### 8.1 环境配置
-
-在仓库根目录执行以下命令。示例使用 Linux、Python 虚拟环境和北京时间。已有部署可直接跳到[日常运行](#daily)。
+### 6.1 环境与配置
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/pip install -e ".[dev]"
 cp -n .env.example .env
 ```
 
-编辑本地 `.env`，填入有相应接口权限的 Tushare Token。日常短线策略无需配置大模型。
+在仓库根目录执行以上命令，再编辑本地 `.env`。日常轮动策略只需要行情凭据，无需配置大模型。
 
-```dotenv
+```bash
+# Tushare 数据源 Token（必填）
 TUSHARE_TOKEN=your_tushare_token
+
+# 平台模式与模拟账户初始权益
 TRADING_MODE=paper
 ACCOUNT_EQUITY=100000
 DB_PATH=./data/decisions.db
+
+# LLM 配置（可选，仅旧链路或专项分析需要）
+DSS_LLM_PROVIDER=deepseek
+DSS_QUICK_THINK_LLM=deepseek-chat
+DEEPSEEK_API_KEY=sk-xxx
+DSS_LLM_BACKEND_URL=https://api.deepseek.com
 ```
 
-`.env.example` 指定了 `paper`。如果未设置 `TRADING_MODE`，代码回退到 `off`。初始资金与账本路径分开配置，修改本金不会自动迁移或重置已有持仓。
+### 6.2 平台日常运维命令
 
-先检查命令入口，再在交易日试运行。首次同步需要网络和可用的历史行情。数据库、个人配置和运行报告均留在本机。
+默认模拟账户本金为 10 万元，使用 `data/decisions.db`。本金与文件名独立。切换前的交易和净值保留在同库 `archive_*` 表，使用 `.venv/bin/python -m dss.platform_cli history --include-legacy` 查看历史平仓。旧记录不参与当前资金、持仓、风控与绩效计算。日常执行按当时报价模拟，原有费用和滑点仍计入成本。指定历史日期或本地仓回退至往日时，默认使用 `data/replays/YYYYMMDD/` 中的独立账本和报告。
+
+连续 5 笔净亏损或权益回撤达到 10% 时暂停新增仓位，继续处理退出。用 `.venv/bin/python -m dss.platform_cli status` 查看原因。人工复核决定恢复后，运行 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"`，系统记录原因并重新开始统计风控区间。
+
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ```bash
-.venv/bin/python -m dss.platform_cli run --help
+# 1. 交易日 14:30 运行，以下两个入口任选一个
+.venv/bin/python -m dss.platform_cli run
+.venv/bin/python -m dss.swing_cli run                      # 等价默认路由
+
+# 2. 试运行（产出报告，不提交本轮模拟成交）
 .venv/bin/python -m dss.platform_cli run --dry-run
-```
 
-试运行会生成报告，也可能初始化数据库或更新行情缓存，但不会提交本轮模拟成交。检查报告里的 `trade_date`、`enabled_strategies`、`blocked_by_data` 和 `data_error`，确认数据可用后再启动日常模拟。
+# 3. 指定历史交易日回放 / 不联网仅用本地仓
+.venv/bin/python -m dss.platform_cli run --date 20261208 --no-sync --dry-run
 
-<a id="daily"></a>
-### 8.2 交易日调度
-
-以下为当前 OpenClaw 调度对应的命令。已有定时任务时无需手工重复启动。新部署需要在仓库外配置调度。OpenClaw 的入口约定见 [SKILL.md](SKILL.md)。
-
-| 北京时间 | 任务 | 命令 |
-|---|---|---|
-| 09:30 | 上午采集，持续到 11:30 最后一轮 | `.venv/bin/python -m dss.interface_layer.minute_collector --session morning` |
-| 13:00 | 下午采集，持续到 15:00 最后一轮 | `.venv/bin/python -m dss.interface_layer.minute_collector --session afternoon` |
-| 14:30 | 复核持仓并生成当日交易计划 | `.venv/bin/python -m dss.swing_cli run` |
-| 盘后 | 同步收盘数据、核对模拟账本与分钟覆盖 | `.venv/bin/python scripts/generate_ops_report.py --sync-close` |
-
-默认情况下，`dss.swing_cli run` 转交给 `dss.platform_cli run`。每天执行其中一个即可。设置 `DSS_LEGACY_SWING=1` 或显式指定 `--legacy` 会切回旧流程。
-
-### 8.3 核验当天执行结果
-
-打开 `data/reports/platform_daily_YYYYMMDD.md` 查看交易计划，同名 JSON 提供可核对的明细。
-
-1. **确认时点**。检查 `trade_date`、`run_kind`、`quote_time` 和 `quote_coverage_pct`。正常的 14:30 盘中运行应为 `intraday`。
-2. **确认落账**。日常模拟应有 `mode=paper`、`persisted=true`，并在账本中留下当日净值。运维日报会交叉核对这两项。
-3. **解释交易结果**。先看 `blocked_by_data`、`risk_pause` 和 `failures`，再核对 `signals`、`buys`、`sells`、`open_positions`。没有新成交也可能是一次正常运行。
-
-```bash
-.venv/bin/python -m dss.platform_cli status
+# 4. 查看当前持仓、历史绩效、平台健康状态、只读导出旧追踪池
 .venv/bin/python -m dss.platform_cli pool
 .venv/bin/python -m dss.platform_cli history
+.venv/bin/python -m dss.platform_cli status
+.venv/bin/python -m dss.platform_cli export-legacy
+
+# 5. 手工登记会改变账本，日常模拟已记录的交易无需重复登记
+.venv/bin/python -m dss.platform_cli buy 000001.SZ --price 12.50 --qty 1000
+.venv/bin/python -m dss.platform_cli sell 000001.SZ --price 13.10
+
+# 6. 生成平台运维日报
+.venv/bin/python scripts/generate_ops_report.py --date 20261208
+
+# 7. 应急回滚至旧版 SwingOrchestrator（不建议日常使用）
+DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 ```
 
-### 8.4 采集检查、迁移与备份
+正常的 14:30 模拟会话应在 `data/reports/platform_daily_YYYYMMDD.json` 中看到 `run_kind=intraday`、`mode=paper` 和 `persisted=true`。核对 `quote_time`、`quote_coverage_pct` 与当日净值。没有新成交时检查 `blocked_by_data`、`risk_pause` 和 `failures`。盘后重跑会读取更新的行情，复盘时优先查看原始报告和账本快照。
+
+### 6.3 分钟采集与独立辅助子系统
 
 ```bash
-# 用实际交易日替换日期
-.venv/bin/python scripts/minute_coverage_report.py --date 20261214
+# 超短线尾盘分析（14:30 后买入，次日早盘卖出参考）
+.venv/bin/python -m dss.interface_layer.tail_analysis --top 5
 
-# 收盘后测接口吞吐，写入隔离临时库
-.venv/bin/python scripts/probe_minute_feed.py --rounds 5
+# 分钟级数据采集与覆盖检查
+.venv/bin/python -m dss.interface_layer.minute_collector --session morning
+.venv/bin/python -m dss.interface_layer.minute_collector --session afternoon
+.venv/bin/python scripts/minute_coverage_report.py --date 20261211
 
-# 幂等导入旧 CSV，保留原文件
+# 尾盘推荐反馈验证与权重优化闭环
+.venv/bin/python -m dss.optimization_engine.run_feedback_loop --mode verify-optimize
+```
+
+### 6.4 分钟库迁移、备份与测速
+
+```bash
+# 旧 CSV 幂等导入，保留原文件
 .venv/bin/python scripts/migrate_minutes.py
-
-# 在线备份到尚不存在的文件，包含已提交的 WAL 内容并执行完整性校验
+# 在线备份到尚不存在的单文件，包含已提交的 WAL 内容并校验完整性
 .venv/bin/python scripts/migrate_minutes.py --backup /tmp/minutes-backup.db
+# 收盘接口测速，临时库隔离，默认对照本地最近收盘日，不检查盘中新鲜度
+.venv/bin/python scripts/probe_minute_feed.py --rounds 5
 ```
 
-收盘测速不检查盘中报价的新鲜度。核对实际交易日时，每场应有 **121 轮快照、120 个股票分钟线时点**。还要检查缺失、异常和分钟线不足的轮次，以及整轮耗时是否低于 60 秒。
+---
 
-<a id="checks"></a>
-### 8.5 故障排查
+## 7. 测试体系与规范治理
 
-| 现象 | 优先检查 |
-|---|---|
-| 有报告，账本没有当日净值 | 查看 `mode`、`persisted`、`kill_switch_active`，确认没有使用 `--dry-run` 或历史日期 |
-| 有信号，未买入 | 查 `failures`、可用现金、整手数量、预估成本和 `risk_pause` |
-| 暂停后仍无法开仓 | 先用 `status` 查触发原因。人工复核决定恢复后，使用 `reset-risk --reason "复核结论"` 留痕 |
-| 快照齐全，分钟线不足 | 分别检查 `minute_batches` 和 `minute_runtime` 中的耗时、请求数与 `bar_error`，核实接口权限和数据延迟 |
-| 运维日报提示漏跑 | 检查 `data/reports/ops_report_YYYYMMDD.md`、`data/audit/alerts.jsonl` 和调度日志，再核对原账本 |
-
-<a id="development"></a>
-## 9. 扩展指南与架构验证
-
-### 9.1 新增策略
-
-1. 在 [dss/strategies](dss/strategies/) 中实现 [Strategy 协议](dss/ports/strategy.py)，定义 `StrategyMetadata`、候选池、信号、持仓复核和退出计划。行情与持仓通过参数传入。
-2. 在独立的策略清单中声明 `strategy_id`、`version`、`class_path`、`sleeve_id` 和 `enabled`。启用项资金权重合计不得超过 1，同一账户不能混用 `standard` 与 `active-short` 两种资金规则。
-3. 用 `run --manifest <清单路径> --dry-run` 检查装配和信号。验证成交、暂停、费用和组合归因时，使用独立回放账本。
-4. 比较开发期、留出期与后续前向表现。记录代码提交、清单摘要、行情区间、费用参数以及是否执行账户暂停。切换配置时保留仍有持仓的旧策略实现。
-
-### 9.2 引入盘中特征
-
-在行情适配器或特征构建层读取 [MinuteStore](dss/data_layer/minute_store.py)，传入明确的 `as_of`。在特征进入 `MarketSnapshot` 前校验覆盖率、样本连续性与时间边界，并定义数据不足时该策略是否允许交易。回放端提供同一口径的特征，策略代码无需感知数据来自实时接口还是历史存储。
-
-### 9.3 可执行的架构约束
-
-| 验证范围 | 规则或场景 | 测试入口 |
-|---|---|---|
-| 领域与应用依赖 | AST 检查领域层导入白名单，拦截应用层直接导入适配器、SQLite、Tushare 和账本实现 | [依赖规则](tests/test_architecture/test_dependency_rules.py) |
-| 策略边界 | 检查基础设施导入，以及 `if backtest`、`if is_backtest` 等显式环境分支 | [反模式检查](tests/test_architecture/test_anti_patterns.py) |
-| 交易会话 | 拒单不成交、缺价估值、费用对账、事务回滚、账户暂停、历史补跑隔离 | [平台回归](tests/test_application/test_platform_p0.py) |
-| 策略与组合 | 风格切换、实际整手成本、持仓时间退出、风险配置隔离 | [主动短线](tests/test_application/test_active_short.py) · [短线规则](tests/test_application/test_short_term.py) |
-| 分钟数据 | 分批重试、过期报价、首次可见版本、分钟线异常、旧数据迁移和备份 | [分钟行情测试](tests/test_data/test_minute_feed.py) |
+### 7.1 分层测试
 
 ```bash
-# 快速检查模块依赖和入口约束
-.venv/bin/python -m pytest -q tests/test_architecture/
-
-# 分层回归，排除 tests/ 顶层的外部接口探测脚本
+# 排除 tests 根目录的外部接口探测脚本
 .venv/bin/python -m pytest -q tests/test_*/
 ```
+
+- **架构守卫测试** [test_architecture](tests/test_architecture/) 使用 AST 校验依赖边界，检查策略是否引入回测专用分支。
+- **契约测试（`tests/test_contracts/`）** 验证策略 Protocol 契约、多行情/账本适配器等价性，以及 `SystemClock.now_iso()` 带连字符/带时区 ISO 时间戳在所有时间边界消费者中的一致性（当日放行 + 未来行阻断）。
+- **端到端与单元回归（`tests/test_application/`、`test_strategies/`、`test_ledger/`、`test_backtest/`）** 覆盖真实 `PlatformMarketDataAdapter` 盘中合成端到端链路、T+1 约束、同股/相关性/Kill-Switch 组合压力测试、账本 v3 幂等与迁移。
+- **交易一致性测试** [test_platform_p0.py](tests/test_application/test_platform_p0.py) 覆盖事务回滚、缺价估值、拒单、风险暂停与历史回放隔离。
+- **分钟数据测试** [test_minute_feed.py](tests/test_data/test_minute_feed.py) 覆盖批量重试、时点过滤、分钟线接口异常与历史迁移。
+
+### 7.2 规范与架构文档
+
+- **OpenSpec 主规范** [openspec/specs/](openspec/specs/)（共 13 项规范，涵盖 `strategy-platform`、`data-quality`、`market-regime`、`portfolio-allocation`、`risk-management`、`trade-execution`、`backtest-validation` 等，可通过 `openspec validate --all` 校验）。
+- **OpenClaw 接入文档** [SKILL.md](SKILL.md)。
+- **本地内部文档（`docs/` 已在 `.gitignore` 中排除，仅保留在本地）** 架构决策记录 `docs/adr/0001~0005`、运维手册 `docs/platform-operations.md`、实盘上线检查清单 `docs/live-checklist.md`。
