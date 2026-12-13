@@ -136,6 +136,10 @@ CREATE TABLE IF NOT EXISTS risk_events (
     id INTEGER PRIMARY KEY, action TEXT NOT NULL, reason TEXT NOT NULL,
     trade_date TEXT NOT NULL, sell_rowid INTEGER, equity REAL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS position_adjustments (
+    position_id TEXT NOT NULL, trade_date TEXT NOT NULL, ratio REAL NOT NULL,
+    PRIMARY KEY(position_id,trade_date)
+);
 CREATE TABLE IF NOT EXISTS daily_marks (
     trade_date TEXT NOT NULL, position_id TEXT NOT NULL, mark REAL NOT NULL, stale INTEGER NOT NULL,
     PRIMARY KEY (trade_date, position_id)
@@ -143,6 +147,14 @@ CREATE TABLE IF NOT EXISTS daily_marks (
 CREATE TABLE IF NOT EXISTS strategy_pnl (
     trade_date TEXT NOT NULL, strategy_id TEXT NOT NULL, net_pnl REAL NOT NULL, budget REAL NOT NULL,
     PRIMARY KEY (trade_date, strategy_id)
+);
+CREATE TABLE IF NOT EXISTS performance_versions (
+    run_id TEXT PRIMARY KEY, first_date TEXT NOT NULL, definition TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS performance_sessions (
+    trade_date TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY (trade_date,kind),
+    FOREIGN KEY (run_id) REFERENCES performance_versions(run_id)
 );
 CREATE TABLE IF NOT EXISTS data_snapshots (
     as_of TEXT PRIMARY KEY,
@@ -158,6 +170,7 @@ CREATE TABLE IF NOT EXISTS data_snapshots (
 # v2 -> v3 增量列；旧库通过 ALTER TABLE 补齐，不重建/不丢数据
 _V3_COLUMNS = {
     "positions": {
+        "strategy_version": "TEXT",
         "strategy_id": "TEXT NOT NULL DEFAULT 'swing-legacy'",
         "sleeve_id": "TEXT NOT NULL DEFAULT 'swing-legacy'",
     },

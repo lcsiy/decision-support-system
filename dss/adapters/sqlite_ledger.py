@@ -7,6 +7,7 @@ v3 迁移后自动读取真实列。
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -32,15 +33,52 @@ class SqliteLedgerAdapter:
         self.conn = connect(self.db_path)
         apply_schema(self.conn)
         self._in_cycle = False
+        self.rule_version = None
+        self.strategy_versions = {}
+
+    def bind_version(self, day, run_id, definition):
+        self.rule_version = "run:" + run_id
+        self.strategy_versions = definition["enabled"]
+        self.conn.execute("INSERT OR IGNORE INTO performance_versions VALUES (?,?,?)",
+                          (run_id, day, json.dumps(definition, ensure_ascii=False, default=str)))
 
     def begin_cycle(self):
         self.conn.execute("BEGIN IMMEDIATE")
-        self._in_cycle = True
-        row = self.conn.execute(
-            "SELECT equity-realized_pnl-unrealized_pnl FROM equity_snapshots ORDER BY snapshot_date LIMIT 1"
-        ).fetchone()
-        if row and row[0] is not None and abs(row[0] - self.initial_equity) > .02:
-            raise ValueError("初始本金与原账本不一致，请核对本金配置与历史净值")
+        try:
+            row = self.conn.execute(
+                "SELECT equity-realized_pnl-unrealized_pnl FROM equity_snapshots ORDER BY snapshot_date LIMIT 1"
+            ).fetchone()
+            if self.initial_equity is None:
+                self.initial_equity = row[0] if row and row[0] is not None else Config.ACCOUNT_EQUITY
+            if (not math.isfinite(self.initial_equity) or self.initial_equity <= 0 or
+                    (row and row[0] is not None and not math.isclose(
+                        row[0], self.initial_equity, abs_tol=.020000001, rel_tol=0))):
+                raise ValueError("初始本金与原账本不一致，请核对本金配置与历史净值")
+            self._in_cycle = True
+        except Exception:
+            self.conn.rollback()
+            self._in_cycle = False
+            raise
+
+    def adjustment_ratios(self, positions, features, day, persist):
+        """保留原成交，按持仓期间除权事件记录再投资等价份额。重复会话不会重复入账。"""
+        if persist and not self._in_cycle:
+            raise RuntimeError("持仓权益调整必须与当日成交处于同一交易事务")
+        result = {}
+        for pos in positions:
+            events = dict(self.conn.execute(
+                "SELECT trade_date,ratio FROM position_adjustments WHERE position_id=? AND trade_date<=?",
+                (pos.position_id, day)))
+            for date, ratio in features.get(pos.ts_code, {}).get("price_links", ()):
+                if pos.entry_date < date <= day and date not in events:
+                    if not math.isfinite(ratio) or ratio <= 0:
+                        raise ValueError("无效的权益衔接因子")
+                    events[date] = ratio
+                    if persist:
+                        self.conn.execute("INSERT INTO position_adjustments VALUES (?,?,?)",
+                                          (pos.position_id, date, ratio))
+            result[pos.position_id] = math.prod(events.values())
+        return result
 
     def finish_cycle(self):
         self.conn.commit()
@@ -78,7 +116,8 @@ class SqliteLedgerAdapter:
                     position_id=trade.position_id,
                     strategy_id=trade.strategy_id,
                     sleeve_id=trade.sleeve_id,
-                    rule_version=f"platform:{trade.strategy_id}:{trade.sleeve_id}",
+                    strategy_version=self.strategy_versions.get(trade.strategy_id),
+                    rule_version=self.rule_version or f"platform:{trade.strategy_id}:{trade.sleeve_id}",
                 )
         else:
             close_position(
@@ -96,7 +135,7 @@ class SqliteLedgerAdapter:
             strategy_id=trade.strategy_id,
             sleeve_id=trade.sleeve_id,
             reason=reason or f"platform:{trade.strategy_id}/{trade.sleeve_id}",
-            rule_version="platform",
+            rule_version=self.rule_version or "platform",
             data_as_of=trade.trade_date,
             client_order_id=order_id,
         )
@@ -157,7 +196,8 @@ class SqliteLedgerAdapter:
             """
         ).fetchone()
         if row is not None and row["net_cashflow"] is not None:
-            return round(base + float(row["net_cashflow"]), 2)
+            settled = sum(t["adjustment_pnl"] for t in ledger_trades(self.conn))
+            return round(base + float(row["net_cashflow"]) + settled, 2)
         snap = self.conn.execute(
             "SELECT cash FROM equity_snapshots WHERE cash IS NOT NULL ORDER BY snapshot_date DESC LIMIT 1"
         ).fetchone()
@@ -214,7 +254,7 @@ class SqliteLedgerAdapter:
                 str(strategy_id),
                 str(sleeve_id),
                 str(action),
-                str(rule_version),
+                self.rule_version or str(rule_version),
                 str(data_as_of),
                 json.dumps(inputs or {}, ensure_ascii=False, default=str),
                 json.dumps(outputs or {}, ensure_ascii=False, default=str),
@@ -298,10 +338,23 @@ class SqliteLedgerAdapter:
         if not self._in_cycle:
             self.conn.commit()
 
-    def risk_pause(self, date, equity, persist=False, simulated_sells=()):
+    def risk_pause(self, date, equity, persist=False, simulated_sells=(), *, sessions=(),
+                   automatic=False, ready=False):
+        self.risk_multiplier = 1.0
         last = self.conn.execute("SELECT * FROM risk_events ORDER BY id DESC LIMIT 1").fetchone()
-        if last and last['action'] == 'STOP_NEW':
-            return last['reason']
+        if last:
+            elapsed = sum(last["trade_date"] < d <= date for d in sessions)
+            if last["action"] == "STOP_NEW":
+                return last["reason"]
+            if last["action"] == "COOLDOWN":
+                if not (automatic and elapsed >= 5 and ready):
+                    return last["reason"]
+                if persist:
+                    self.risk_event("RESUME_HALF", "冷却期结束且允许开仓，五日半风险", date, equity)
+                self.risk_multiplier = .5
+                return ""
+            if last["action"] == "RESUME_HALF" and elapsed < 5:
+                self.risk_multiplier = .5
         peak = self.conn.execute(
             "SELECT MAX(equity) FROM equity_snapshots WHERE snapshot_date>?",
             (last['trade_date'] if last else '',),
@@ -318,7 +371,7 @@ class SqliteLedgerAdapter:
         decision = checker.evaluate(AccountState(equity, peak, losses))
         reason = " / ".join(decision.reasons)
         if decision.triggered and persist:
-            self.risk_event("STOP_NEW", reason, date, equity)
+            self.risk_event("COOLDOWN" if automatic else "STOP_NEW", reason, date, equity)
         return reason
 
     def restore_budgets(self, registry, date, sessions):

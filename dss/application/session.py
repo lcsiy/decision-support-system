@@ -23,7 +23,8 @@ def marked_portfolio(positions, cash, marks, sales):
 def capital_sleeves(registry, sleeve_ids, portfolio, buffer, max_positions):
     used = defaultdict(float)
     for pos in portfolio["positions"]:
-        used[pos.sleeve_id] += pos.qty * portfolio["prices"][pos.ts_code]
+        adjustment = portfolio.get("position_adjustments", {}).get(pos.position_id, 0)
+        used[pos.sleeve_id] += pos.qty * portfolio["prices"][pos.ts_code] + adjustment
     sleeves = {}
     for strategy in registry.enabled():
         meta = strategy.metadata

@@ -1,0 +1,28 @@
+# 开发代理主动调用 CLI 托管审查，关闭远程 PR 自动审查以避免重复。
+language: zh-CN
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: false
+  path_filters:
+    - "!**/.env*"
+    - "!**/*.db*"
+    - "!**/*.sqlite*"
+    - "!data/**"
+    - "!backups/**"
+    - "!logs/**"
+  path_instructions:
+    - path: "dss/**/*.py"
+      instructions: "核对 OpenSpec 和 DDD 依赖方向。领域与策略不能访问网络、SQLite 或系统时钟，不能按是否回测改变逻辑。"
+    - path: "dss/{strategies,application,kernel,backtest}/**/*.py"
+      instructions: "核对 14:30 信息可见性、信号冷却期、交易日历和交易成本。检查是否依赖未来数据、幸存者样本或长期空仓。"
+    - path: "dss/{ledger,performance,risk}/**/*.py"
+      instructions: "检查 T+1、整手、现金、部分失败、幂等、事务回滚和净值归因。对账不能依赖 assert，缺报价不能模拟成交。"
+    - path: "dss/{adapters,data_layer,interface_layer}/**/*.py"
+      instructions: "检查行情日期、可用时点、批次完整性、限流重试和 SQLite 读写隔离。异常、缺失和迟到的数据要可识别。"
+    - path: "config/**/*.json"
+      instructions: "核对启停清单、版本、资金上限、交易费用和模拟模式，要求配置变更有契约与回归依据。"
+    - path: "scripts/**/*.py"
+      instructions: "检查回放独立账本、同口径基准、样本外验证、持仓浮盈亏和成本。迁移或备份须保护源数据。"
+    - path: "tests/**/*.py"
+      instructions: "要求可复现的失败用例，使用测试替身和临时账本，避免访问外部服务或写入日常账户。"

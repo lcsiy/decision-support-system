@@ -39,7 +39,7 @@ def test_contract_block_declares_required_keys(cls):
     assert "## 输出契约（强制）" in prompt
     for field in cls.required_fields:
         assert f"`{field}`" in prompt
-    for field, options in cls.field_enums.items():
+    for options in cls.field_enums.values():
         for opt in options:
             assert f'"{opt}"' in prompt
 
@@ -118,3 +118,20 @@ def test_parse_result_populates_verdict_and_reasoning():
                                   "conclusion": "找不到持有理由"})
     assert result.verdict == "ACCEPT_SELL"
     assert result.reasoning == "找不到持有理由"
+
+
+def test_buy_batch_keeps_agent_output_error(monkeypatch):
+    import pandas as pd
+    from dss.llm_analyst import buy_side
+
+    def invalid(*args):
+        raise AgentOutputError("invalid verdict")
+
+    monkeypatch.setattr(buy_side.TechnicalAnalyst, "analyze", invalid)
+    monkeypatch.setattr(buy_side.NewsSentimentAnalyst, "analyze", invalid)
+    monkeypatch.setattr(buy_side, "_ohlcv_summary", lambda df: "fixture")
+    result, = buy_side.analyze_batch_buy([dict(
+        ts_code="000001.SZ", ohlcv_df=pd.DataFrame({"close": [10]*12}),
+        market_env={"regime": "range"})])
+    assert result["trader"]["verdict"] == "FAILED"
+    assert result["llm_failure"] == "invalid verdict"

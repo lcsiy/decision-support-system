@@ -50,6 +50,7 @@ def main():
             if n+1 < args.rounds:
                 time.sleep(2)
     path = Path(Config.REPORT_DIR) / f"minute_probe_{datetime.now():%Y%m%d_%H%M%S}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(stats, indent=2, ensure_ascii=False))
     print(path)
     return int(any(r["total_seconds"] >= 60 or r["received"] != r["expected"]

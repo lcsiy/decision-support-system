@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import closing
+from pathlib import Path
+import sqlite3
 from copy import deepcopy
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -15,6 +18,8 @@ from dss.backtest.validation import deflated_sharpe_ratio, sharpe_ratio, two_x_c
 from dss.performance.metrics import account_metrics
 from dss.ledger.fees import FeeModel
 from dss.performance.metrics import compute_trade_metrics
+from dss.performance.observations import read_observations
+from dss.performance.windows import period
 from dss.strategies.common import is_main_board
 
 
@@ -98,9 +103,19 @@ def run_strategy_backtest(
                     "reason": sale["reason"],
                 })
             equity_curve.append({"date": day, **result["account"], "positions": len(result["open_positions"])})
+        path = Path(directory)/"ledger.db"
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as conn:
+            points = read_observations(conn, end_date, "replay")
+        if len(points) != len(equity_curve):
+            raise ValueError("单策略观察不完整")
+        summary = period(points)
     pnls = [t["pnl_pct"] for t in trades]
     metrics = result["performance"]
     metrics.update(account_metrics([row["equity"] for row in equity_curve], cfg.initial_cash))
+    metrics.update({k: summary["total"][k] for k in (
+        "days", "held_days", "longest_flat", "avg_exposure_pct", "fees", "slippage",
+        "total_costs", "gross_pnl", "double_cost_net", "benchmark_pct", "excess_pct")})
+    metrics.update(run_id=result["run_id"], market_complete=summary["complete"])
     stressed = compute_trade_metrics(
         two_x_cost_stress(pnls, cfg.extra_cost_pct), weight=1.0 / cfg.max_positions,
     )
@@ -113,7 +128,7 @@ def run_strategy_backtest(
         final_equity=equity_curve[-1]["equity"] if equity_curve else cfg.initial_cash,
         cost_stress_metrics=stressed,
         dsr=dsr,
-        cost_stress_positive=metrics["avg_pnl_pct"] > 0 and stressed["avg_pnl_pct"] > 0,
+        cost_stress_positive=metrics["double_cost_net"] > 0 and sum(t["pnl"]-t["fees"] for t in trades) > 0,
         mfe_mae=mfe_mae,
     )
 

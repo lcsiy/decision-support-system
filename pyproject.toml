@@ -20,6 +20,9 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-mock>=3.10",
+    "ruff==0.17.7",
+    "PyYAML>=6.0",
+    "langchain-openai>=1,<2",
 ]
 
 [project.scripts]

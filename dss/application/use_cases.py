@@ -201,14 +201,16 @@ class AllocateCapital:
             held_codes.add(position.ts_code)
             counts[position.strategy_id] = counts.get(position.strategy_id, 0) + 1
             mark = prices.get(position.ts_code) or position.entry_price
-            notional = float(position.qty) * float(mark)
+            adjustment = portfolio.get("position_adjustments", {}).get(position.position_id, 0)
+            notional = float(position.qty) * float(mark) + adjustment
             sleeve_used[position.sleeve_id] = sleeve_used.get(position.sleeve_id, 0) + notional
             gross += notional
             sector = sectors.get(position.ts_code, "unknown")
             sector_exposure[sector] = sector_exposure.get(sector, 0.0) + notional
             sector_counts[sector] = sector_counts.get(sector, 0) + 1
             stop = float(position.stop_price or position.entry_price * 0.95)
-            heat += max(0.0, float(mark) - stop) * float(position.qty)
+            equivalent_qty = position.qty + adjustment / float(mark) if float(mark) > 0 else position.qty
+            heat += max(0.0, float(mark) - stop) * equivalent_qty
 
         sleeve_cash: Dict[str, float] = {
             sid: float(s.cash) for sid, s in self.sleeves.items()
@@ -236,7 +238,8 @@ class AllocateCapital:
             if len(held_codes) >= self.max_positions:
                 rejections.append(Rejection(signal, "max_positions"))
                 continue
-            if counts.get(signal.strategy_id, 0) >= self.max_positions_per_strategy:
+            limit = metadata.risk_profile.get("max_positions", self.max_positions_per_strategy)
+            if counts.get(signal.strategy_id, 0) >= min(limit, self.max_positions_per_strategy):
                 rejections.append(Rejection(signal, "strategy_position_limit"))
                 continue
 
@@ -273,6 +276,8 @@ class AllocateCapital:
             sizing_floor = 0 if account_sizing else sizing_equity * self.cash_buffer_pct
             cap = min(self.max_gross_exposure, exposure_cap if exposure_cap is not None else 1.0)
             sleeve_cap = policy.exposure_cap if policy else 1.0
+            if not sleeve:
+                cap = min(cap, sleeve_cap)
             multiplier = size_multiplier * (policy.size_multiplier if policy else 1.0)
             risk_pct = (
                 float(sleeve.risk_budget_pct) if sleeve is not None
@@ -298,7 +303,7 @@ class AllocateCapital:
                     total_exposure=gross if not sleeve else 0.0,
                 ),
                 SizingConfig(
-                    risk_per_trade_pct=risk_pct,
+                    risk_per_trade_pct=risk_pct * portfolio.get("risk_multiplier", 1.0),
                     max_position_pct=float(metadata.risk_profile.get("max_position_pct", 0.20)),
                     max_gross_exposure=1.0 if sleeve else cap,
                 ),
@@ -311,6 +316,8 @@ class AllocateCapital:
                                 equity * 0.30 - sector_exposure.get(sector, 0.0),
                                 sleeve_nav * sleeve_cap - sleeve_used.get(sleeve_id, 0))
                 qty = min(qty, self._lot(max(0, remaining) / entry))
+            else:
+                qty = min(qty, self._lot(max(0, equity * cap - gross) / entry))
             if account_sizing:
                 # 整手向下取整，买入成本也必须在剩余预算内。
                 available = min(sizing_cash, cash - equity * self.cash_buffer_pct)

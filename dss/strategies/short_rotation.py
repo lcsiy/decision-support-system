@@ -115,7 +115,7 @@ class _Rotation:
         px = snapshot.features.get(position.ts_code, {}).get("close")
         held = snapshot.index_state.get("trading_days_map", {}).get(position.position_id, 0)
         reason = "HOLD"
-        if not px or px <= 0:
+        if not px or not isfinite(px) or px <= 0:
             reason = "no_price"
         elif position.entry_date >= snapshot.trade_date:
             reason = "T+1"

@@ -14,7 +14,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List
 
-from dss.llm_analyst.agents.base import _ohlcv_summary, _news_summary
+from dss.llm_analyst.agents.base import AgentOutputError, AgentResult, _ohlcv_summary, _news_summary
 from dss.llm_analyst.agents.technical import TechnicalAnalyst
 from dss.llm_analyst.agents.news_analyst import NewsSentimentAnalyst
 from dss.llm_analyst.agents.swing_trader import SwingTrader
@@ -117,7 +117,6 @@ def analyze_candidate(
 
     # 容错：仅网络/超时异常可降级，且显式标注"降级"；输出校验失败（AgentOutputError）
     # 直接上抛 —— 宁让该候选分析失败，也不把默认 HOLD 伪装成 LLM 判定。
-    from dss.llm_analyst.agents.base import AgentResult, AgentOutputError
     if tech_result is None:
         tech_result = AgentResult(
             agent_name="technical_analyst", agent_role="技术分析师",

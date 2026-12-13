@@ -8,9 +8,14 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+
+def balances_match(expected: float, equity: float) -> bool:
+    """绝对误差上限两分。额外 1e-9 元仅吸收二进制浮点边界误差。"""
+    return math.isfinite(equity) and math.isclose(expected, equity, abs_tol=0.02 + 1e-9, rel_tol=0)
 
 
 def dedup_trades(trades: Iterable[dict]) -> Tuple[List[dict], List[dict]]:
@@ -136,7 +141,21 @@ class PortfolioPerformance:
         }
 
 
-def ledger_trades(conn, include_legacy=False, *, archived=False):
+def position_factors(conn, as_of=None):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='position_adjustments'").fetchone():
+        return {}
+    factors = {}
+    for key, ratio in conn.execute("""SELECT position_id,ratio FROM position_adjustments
+            WHERE (? IS NULL OR trade_date<=?) ORDER BY trade_date""", (as_of, as_of)):
+        factors[key] = factors.get(key, 1.) * ratio
+    return factors
+
+
+def adjustment_value(ratio, quantity, price):
+    return round((ratio - 1) * quantity * price, 2)
+
+
+def ledger_trades(conn, include_legacy=False, *, archived=False, as_of=None):
     """按成交成本计算闭合交易，稳定使用卖出成交顺序统计连亏。"""
     prefix = "archive_" if archived else ""
     query = f"""
@@ -146,18 +165,22 @@ def ledger_trades(conn, include_legacy=False, *, archived=False):
               SELECT position_id, SUM(fees+slippage) costs,
                      SUM(CASE WHEN side='buy' THEN fees+slippage ELSE 0 END) buy_cost,
                      MAX(CASE WHEN side='sell' THEN rowid ELSE 0 END) sell_rowid
-                FROM {prefix}fills GROUP BY position_id
+                FROM {prefix}fills WHERE (:end IS NULL OR replace(substr(fill_time,1,10),'-','')<=:end)
+               GROUP BY position_id
           ) f ON f.position_id=p.position_id
          WHERE p.status='closed' AND p.duplicate_of IS NULL
            AND p.entry_price>0 AND p.exit_price IS NOT NULL
-           AND (? OR (p.legacy=0 AND p.strategy_id!='swing-legacy'))
+           AND (:end IS NULL OR p.exit_date<=:end)
+           AND (:legacy OR (p.legacy=0 AND p.strategy_id!='swing-legacy'))
          ORDER BY p.exit_date, sell_rowid, p.position_id
     """
+    factors = position_factors(conn, as_of) if not archived else {}
     trades = []
-    for row in conn.execute(query, (int(include_legacy),)):
+    for row in conn.execute(query, {"end": as_of, "legacy": int(include_legacy)}):
         t = dict(row)
         qty = t['quantity'] or 1  # 历史仅有价格的记录保留价差收益
-        t['net_pnl'] = round((t['exit_price'] - t['entry_price']) * qty - t['costs'], 2)
+        t["adjustment_pnl"] = adjustment_value(factors.get(t["position_id"], 1), qty, t["exit_price"])
+        t['net_pnl'] = round((t['exit_price'] - t['entry_price']) * qty - t['costs'] + t["adjustment_pnl"], 2)
         t['pnl_pct'] = t['net_pnl'] / (t['entry_price'] * qty + t['buy_cost']) * 100
         trades.append(t)
     return trades
@@ -232,18 +255,22 @@ class PerformanceEngine:
         benchmark_pct: Optional[float] = None,
         include_legacy: bool = False,
         initial_equity: Optional[float] = None,
+        as_of: Optional[str] = None,
     ) -> PortfolioPerformance:
-        trades = ledger_trades(conn, include_legacy)
+        trades = ledger_trades(conn, include_legacy, as_of=as_of)
         result = self.from_trades_by_strategy(trades, weight=weight, benchmark_pct=benchmark_pct)
         if include_legacy:
             return result
         equity = list(conn.execute(
-            "SELECT equity,realized_pnl,unrealized_pnl FROM equity_snapshots ORDER BY snapshot_date"
+            """SELECT equity,realized_pnl,unrealized_pnl FROM equity_snapshots
+            WHERE (? IS NULL OR snapshot_date<=?) ORDER BY snapshot_date""", (as_of, as_of)
         ))
         if equity and initial_equity is None:
             initial_equity = equity[0][0] - (equity[0][1] or 0) - (equity[0][2] or 0)
         series = {}
-        for date, sid, pnl, budget in conn.execute("SELECT * FROM strategy_pnl ORDER BY trade_date"):
+        for sid, pnl, budget in conn.execute(
+                """SELECT strategy_id,net_pnl,budget FROM strategy_pnl
+                WHERE (? IS NULL OR trade_date<=?) ORDER BY trade_date""", (as_of, as_of)):
             series.setdefault(sid, (budget, []))[1].append(pnl)
         for sid, (budget, profits) in series.items():
             if sid not in result.by_strategy:
@@ -251,6 +278,12 @@ class PerformanceEngine:
             result.by_strategy[sid].metrics.update(account_metrics([budget+x for x in profits], budget))
         result.combined.metrics.update(account_metrics([r[0] for r in equity], initial_equity))
         for sid, report in [(None, result.combined), *result.by_strategy.items()]:
+            if report.benchmark_pct is not None and "return_pct" in report.metrics:
+                report = replace(report, excess_pct=round(report.metrics["return_pct"] - report.benchmark_pct, 2))
+                if sid is None:
+                    result = replace(result, combined=report)
+                else:
+                    result.by_strategy[sid] = report
             amounts = [t["net_pnl"] for t in trades if sid is None or t["strategy_id"] == sid]
             losses = -sum(v for v in amounts if v < 0)
             report.metrics["profit_factor"] = round(sum(v for v in amounts if v > 0)/losses, 4) if losses else None

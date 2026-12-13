@@ -38,11 +38,13 @@ def deflated_sharpe_ratio(
 def probability_of_backtest_overfitting(
     performance_matrix: Sequence[Sequence[float]],
     n_splits: int = 8,
-) -> float:
+) -> float | None:
     """简化 CSCV：按列切分 IS/OS，统计 IS 最优在 OS 落到后 50% 的比例。"""
     matrix = np.asarray(performance_matrix, dtype=float)
     if matrix.ndim != 2 or matrix.shape[0] < 2 or matrix.shape[1] < 4:
-        return 0.0
+        return None
+    if n_splits < 2 or not np.isfinite(matrix).all():
+        return None
     n_configs, n_periods = matrix.shape
     cuts = np.array_split(np.arange(n_periods), min(n_splits, n_periods))
     overfit = total = 0
@@ -80,8 +82,8 @@ class TrialRecord:
     p_value: float
     train_metrics: dict = field(default_factory=dict)
     test_metrics: dict = field(default_factory=dict)
-    dsr: float = 0.0
-    pbo: float = 0.0
+    dsr: float | None = None
+    pbo: float | None = None
     mfe_pct: float = 0.0
     mae_pct: float = 0.0
     conclusion: str = ""

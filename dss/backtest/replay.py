@@ -20,6 +20,7 @@ class Replay:
     observe_pause: bool = False
     manifest_path: Optional[Path] = None
     historical_fees: bool = False
+    sticky_pause: bool = False
 
 
 def historical_a_share_fees(day: str) -> FeeModel:
@@ -35,7 +36,7 @@ class PanelFeed:
         self.panel = panel
         self.states = states
         self.dates = sorted(states)
-        if any(d not in states for d in panel["trade_date"].astype(str).unique()):
+        if set(panel["trade_date"].astype(str)) != set(states):
             raise ValueError("缺少历史交易日环境数据")
         self.sectors = sectors or {}
         self.returns = returns if returns is not None else panel.pivot_table(
@@ -63,7 +64,7 @@ class PanelFeed:
         for date, day in self.panel.groupby("trade_date", sort=True):
             features = {row["ts_code"]: row_to_features(row) for row in day.to_dict("records")}
             self.current = MarketSnapshot(
-                as_of=str(date), trade_date=str(date), source="warehouse_replay", adjustment="none",
+                as_of=str(date), trade_date=str(date), source="warehouse_replay", adjustment="reference_link",
                 is_intraday=False, features=features, index_state=self.states[str(date)],
             )
             yield str(date)

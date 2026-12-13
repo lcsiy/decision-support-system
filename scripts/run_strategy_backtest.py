@@ -16,11 +16,12 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from dss.backtest.gates import check_live_gate
+from dss.backtest.gates import check_live_gate, assess_evidence
 from dss.backtest.prepare import build_regime_states, load_panel_from_warehouse
 from dss.backtest.strategy_backtest import StrategyBacktestConfig, run_strategy_backtest
 from dss.config import Config
 from dss.platform_cli import load_strategy_registry
+from dss.performance.trials import register_research
 from dss.data_layer.warehouse import Warehouse
 from dss.strategies.momentum import MomentumDailyStrategy
 from dss.strategies.momentum_v2 import MomentumDailyV2
@@ -91,14 +92,9 @@ def main() -> int:
             observe_pause=args.continuous,
         ),
     )
-    gate_ok, gate_reasons = check_live_gate(
-        {
-            **result.metrics,
-            "dsr": result.dsr,
-            "cost_stress_positive": result.cost_stress_positive,
-        },
-        paper_weeks=args.paper_weeks,
-    )
+    evidence = {**result.metrics, "cost_stress_positive": result.cost_stress_positive}
+    # 单独一轮无法推断所有历史参数尝试次数，单次 DSR 仅作为诊断。
+    gate_ok, gate_reasons = check_live_gate(evidence, paper_weeks=args.paper_weeks)
     report = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "strategy": args.strategy,
@@ -112,6 +108,7 @@ def main() -> int:
         "mfe_mae": result.mfe_mae,
         "final_equity": result.final_equity,
         "gate_ok": gate_ok,
+        "assessment": assess_evidence(evidence, paper_weeks=args.paper_weeks),
         "gate_reasons": list(gate_reasons),
         "trade_count": len(result.trades),
         "trade_pnls": [t["pnl_pct"] for t in result.trades],
@@ -122,6 +119,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = "_continuous" if args.continuous else ""
     out = out_dir / f"backtest_{args.strategy}_{args.start}_{args.end}{suffix}.json"
+    report["trial_id"] = register_research(
+        Config.DATA_DIR/"validation", args.strategy,
+        dict(arguments=vars(args), config_hash=load_strategy_registry()[2]),
+        {k: v for k, v in report.items() if k not in {"generated_at", "trades"}})
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"WROTE {out}")

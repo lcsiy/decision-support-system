@@ -18,6 +18,8 @@ flowchart TB
         CLI["CLI 入口 (platform_cli / swing_cli)"]
         Skill["OpenClaw Skill (SKILL.md)"]
         Ops["组合回放 (replay_day)"]
+        Check["研发检查 (local_review)"]
+        Daily["运维日报 (generate_ops_report)"]
         Collector["分钟采集 (MinuteCollector)"]
     end
 
@@ -31,6 +33,7 @@ flowchart TB
         Kernel["交易内核 (TradingKernel)"]
         RegimeSvc["市场状态与策略预算"]
         Features["特征面板 (features)"]
+        Metrics["绩效统计 (windows / monitor)"]
     end
 
     subgraph Strategies["Pluggable Strategies · 可插拔策略层"]
@@ -58,12 +61,19 @@ flowchart TB
         LedgerDB[("交易账本 decisions.db")]
         MinuteDB[("分钟库 minutes.db")]
         Reports["日报与审计"]
+        Trials["试验记录与分版本对照"]
     end
 
     CLI --> Boot
     Skill --> CLI
     Skill --> Collector
     Ops --> CLI
+    Check --> Ops
+    Check --> Trials
+    Daily --> Metrics
+    Daily -. "只读" .-> LedgerDB
+    Daily -. "匹配运行版本" .-> Trials
+    Daily --> Reports
     CLI --> Guard
     Boot --> AppKernel
     Boot --> Driven
@@ -159,13 +169,14 @@ sequenceDiagram
         MD-->>CLI: MarketSnapshot
     end
     CLI->>Ledger: 读取持仓、现金与历史信号预算
+    CLI->>Ledger: 绑定策略版本、清单、代码和费用标识
     CLI->>Strat: ReviewPositions 按持仓原策略复核
     Strat-->>CLI: HOLD / STOP_LOSS / TARGET / TIME_STOP
     opt 允许落账且卖出通过 T+1 与可交易性检查
         CLI->>Broker: 提交卖单并模拟成交
         CLI->>Ledger: 更新持仓，记录退出和费用
     end
-    CLI->>CLI: 重估权益与策略预算，检查账户暂停
+    CLI->>CLI: 按持仓权益调整重估风险，检查冷却与恢复预算
     CLI->>Kernel: run_once 复用本轮行情与卖出后的组合
     Kernel->>Strat: 遍历 enabled() 策略生成信号
     Kernel->>Kernel: AllocateCapital 分配资金，RiskManager 复核
@@ -176,7 +187,7 @@ sequenceDiagram
     Kernel-->>CLI: 信号、受理结果与拦截原因
     opt paper 且非 dry-run 且全局停机未生效
         CLI->>Broker: 仅对已受理的新买单模拟成交
-        CLI->>Ledger: 核对现金流和归因，提交净值与决策快照
+        CLI->>Ledger: 核对现金流和归因，提交净值、决策与绩效观察
     end
     CLI-->>Trigger: platform_daily_YYYYMMDD.md / .json
 ```
@@ -201,6 +212,12 @@ sequenceDiagram
 [SizeSwitch](dss/strategies/short_rotation.py) 在主板上市至少 180 天、20 日均成交额至少 2,000 万元且满足交易条件的股票中，用市值最小的 300 只观察小盘股走势。若这组股票的 20 日收益中位数不高于 −5% 且 5 日收益中位数为负，策略转向大市值、低相对波动股票。其他时间优先选小市值股票。最终候选还需满足当日涨跌幅绝对值小于 5%、量比小于 1.5 等要求。
 
 [RotationRegimePolicy](dss/domain/regime.py) 独立判断是否允许开仓及策略市值上限。持仓从 T+1 起在决策时点检查 4% 止损、6% 止盈和持有满 5 个交易日的时间退出，无法卖出时顺延。分钟采集不会触发止损。
+
+**时点与权益**
+
+盘中个股和上证指数必须提供同日行情时间，排除未来或超过 60 秒的报价后重新核算股票覆盖。14:30 缺报价不能用当天收盘价或昨收模拟成交。分钟仓快照与标准线分别完成数据提交后才确认可用时间。CSV 与单股决策补录仅参与盘后兼容读取。
+
+以昨日原始收盘和今日参考昨收的比率衔接价格，滚动特征按当日价格尺度表达。持仓期间的衔接事件写入 `position_adjustments`，按标的持仓和日期去重。模拟账户按分配再投资等价份额估值，退出时结清调整项，保留原始买入股数、交易价格及费用。该估算不包含真实分红到账时间、股息税和碎股交收。手动交易应核对实际持仓变动。
 
 **成本模型与计算示例**
 
@@ -237,9 +254,9 @@ sequenceDiagram
 
 `dev` 从 2022-05-05 到 2026-12-04，`extended` 从 2021 年初至 2022-05-04，均用于开发。`holdout` 为 2020 年历史留出期。每段用 10 万元独立启动，段内跨年结转。行情仓需覆盖各段及至少 120 个自然日预热期。各场景均用独立账本，输出清单、净值、逐笔归因及汇总。
 
-`old` 是上一版，`sized` 仅调整其资金配置，`switch` 为当前版本。以上持续交易场景仅记录账户暂停信号。`_tax` 按交易日调整卖出印花税和过户费，同时影响开仓成本过滤。`_pause` 执行日常暂停规则且无人恢复，不能将持续交易的收益当作无人值守的结果。`--research` 还会在开发数据上重放第一轮双策略 `new`、只运行小市值的 `core` 和 `full`、回撤配小市值的 `pair`。更早的策略比较保留在 `scripts/compare_short_term.py`。
+`old` 是上一版，`sized` 仅调整其资金配置，`switch` 为当前版本。以上持续交易场景仅记录账户暂停信号。`_tax` 按交易日调整卖出印花税和过户费，同时影响开仓成本过滤。`_pause` 执行模拟冷却及恢复规则，`switch_sticky` 对照旧版暂停后无人恢复，不能将持续交易的收益当作无人值守的结果。`--research` 还会在开发数据上重放第一轮双策略 `new`、只运行小市值的 `core` 和 `full`、回撤配小市值的 `pair`。更早的策略比较保留在 `scripts/compare_short_term.py`。
 
-连续回放使用本地日线，按相同区间和初始资金对照扣费后收益、胜率、最大回撤、成交次数与平均仓位。比较 `switch` 与 `switch_pause` 可以观察账户暂停对结果的影响。2020 年留出区间早于开发期，后续仍需进行前向验证。日线回放无法还原历史 14:30 的实际报价。
+运行 `.venv/bin/python scripts/compare_active_short.py --review` 可复核四种组合的持续交易、分阶段恢复、旧版暂停与历史费率场景。连续回放使用本地日线，按相同区间和初始资金对照扣费后收益、胜率、最大回撤、成交次数与平均仓位。比较 `switch` 与 `switch_pause` 可以观察账户暂停对结果的影响。2020 年留出区间早于开发期，后续仍需进行前向验证。日线回放无法还原历史 14:30 的实际报价。
 
 ---
 
@@ -265,6 +282,7 @@ sequenceDiagram
 | `decisions`、`data_snapshots` | 当时看到了哪些行情、策略参数和判断依据？ |
 | `session_signals`、`risk_events` | 为什么标的仍在冷却，账户何时暂停或恢复？ |
 | `daily_marks`、`strategy_pnl`、`equity_snapshots` | 持仓如何估值，各策略的净盈亏能否解释账户权益变化？ |
+| `performance_versions`、`performance_sessions` | 当日使用哪个代码和费用版本？哪些成交和未平仓盈亏应该归入该版本？ |
 
 允许落账时，`begin_cycle` 通过 `BEGIN IMMEDIATE` 开启事务并核对历史本金。入口拒绝向已有后续净值的账户倒插交易。提交前校验下列两项恒等式，每项允许的绝对误差为 0.02 元。
 
@@ -286,8 +304,9 @@ OpenClaw 在 09:30 和 13:00 启动，按北京时间每分钟约第 8 秒采样
 | 表 | 每日计划 | 数据语义 |
 |---|---|---|
 | `minute_quotes` | 242 轮 | 每 500 只股票一批，指数独立一批。最新价、买一卖一、日内开高低、昨收、当日累计量额和行情时间。缺失或失效的报价保留状态 |
-| `stock_bars` | 240 轮 | `rt_min` 每轮一次批量请求。09:31 和 13:01 开始，按分钟结束时间存 OHLC、当分钟量额。保留零成交记录，策略应另行判断可交易性 |
+| `stock_bars` | 240 轮 | `rt_min` 按每批最多 1,000 个代码请求，每轮第 52 秒后不再发起新批次。09:31 和 13:01 开始，按分钟结束时间存 OHLC、当分钟量额。保留零成交记录，策略应另行判断可交易性 |
 | `minute_batches`、`minute_runtime` | 每轮 | 股票池来源、应收、实收、有效数量、异常原因、整轮耗时和请求数 |
+| `minute_bar_batches` | 每轮 | 标准线本分钟返回数、缺失数、缺失代码样例、写入数及失败原因 |
 | `minute_imports` | 迁移时 | 已导入文件、SHA-256 和行数，防止重复导入 |
 
 按时点查询分钟数据时，传入实际决策时刻 `as_of`，按北京时间筛选。14:30:00 尚未发布的 14:30 数据不能提前用于决策。快照截面默认要求 100% 有效，示例允许少量停牌，覆盖不足时抛出异常。标准线可能延迟或缺失，调用方需检查行数、连续性和成交量。旧 CSV 和决策补录没有可核验的整批发布时间，仅供非严格研究。指数目前只有快照，不能据此推算分钟内高低价。
@@ -360,7 +379,13 @@ decision-support-system/
 │   │   ├── replay.py                # PanelFeed 与日常交易会话的连续回放
 │   │   ├── strategy_backtest.py     # 单策略回测
 │   │   └── walk_forward.py          # 滚动窗口验证
-│   ├── performance/                 # 分策略与组合绩效归因
+│   ├── performance/
+│   │   ├── identity.py              # 执行源码、清单、费用与风控指纹
+│   │   ├── observations.py          # 盘中观察与开仓版本归属
+│   │   ├── metrics.py               # 交易和账户统计
+│   │   ├── windows.py               # 分期净值、成本、持续性与基准
+│   │   ├── monitor.py               # 阶段表现、偏差和周报
+│   │   └── trials.py                # 试验登记与版本对照
 │   ├── controls/                    # 运行模式与全局停机开关
 │   ├── governance/                  # 审计、监控与运维告警
 │   ├── ops/                         # 备份与运维支持
@@ -371,6 +396,10 @@ decision-support-system/
 │   ├── optimization_engine/         # 尾盘推荐反馈与验证
 │   └── llm_analyst/                 # 旧链路和专项研究的可选增强模块
 ├── scripts/
+│   ├── review_changes.py            # 预览并隔离选定的 CodeRabbit 送审文件
+│   ├── local_review.py              # 工作区与 Git 暂存快照本地校验
+│   ├── validate_strategy.py         # 同源回放和试验记录
+│   ├── validation_worker.py         # 隔离执行受检版本
 │   ├── compare_active_short.py      # 新旧组合、资金配置、成本和暂停规则对照
 │   ├── replay_portfolio.py          # 跨交易日连续回放
 │   ├── summarize_replay.py          # 组合、每日净值与持仓归因汇总
@@ -391,12 +420,16 @@ decision-support-system/
 │   ├── minute_data/minutes.db       # 分钟快照与标准分钟线
 │   ├── decisions.db                 # 统一模拟交易账本
 │   ├── replays/                     # 历史补跑隔离目录
+│   ├── validation/                  # 本地试验、历史对照和前向验证记录
 │   ├── reports/                     # 交易报告、覆盖率与运维日报
 │   └── audit/                       # 决策审计与异常告警
 ├── docs/                            # 本地 ADR 与运维资料
 ├── openspec/
 │   ├── specs/                       # OpenSpec 主规范
 │   └── changes/archive/             # 已归档变更提案与设计文档
+├── AGENTS.md                        # 开发、复核及变更归档流程
+├── .githooks/pre-commit              # 本地提交前检查
+├── .coderabbit.yaml                  # CLI 托管审查规则，远程 PR 自动审查关闭
 ├── SKILL.md                         # OpenClaw Skill 接入与运行说明
 ├── pyproject.toml                   # 包元数据、依赖与命令入口
 └── .env.example                     # 环境变量模板
@@ -436,9 +469,13 @@ DSS_LLM_BACKEND_URL=https://api.deepseek.com
 
 默认模拟账户本金为 10 万元，使用 `data/decisions.db`。本金与文件名独立。切换前的交易和净值保留在同库 `archive_*` 表，使用 `.venv/bin/python -m dss.platform_cli history --include-legacy` 查看历史平仓。旧记录不参与当前资金、持仓、风控与绩效计算。日常执行按当时报价模拟，原有费用和滑点仍计入成本。指定历史日期或本地仓回退至往日时，默认使用 `data/replays/YYYYMMDD/` 中的独立账本和报告。
 
-连续 5 笔净亏损或权益回撤达到 10% 时暂停新增仓位，继续处理退出。用 `.venv/bin/python -m dss.platform_cli status` 查看原因。人工复核决定恢复后，运行 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"`，系统记录原因并重新开始统计风控区间。
+模拟账户连续 5 笔扣费后亏损或本轮权益回撤达到 10% 时，只处理退出。触发日记为第 0 日。自第 5 个交易日起，数据有效且至少一个启用策略允许开仓时，系统记录恢复事件并重设本轮风控统计起点。恢复日起 5 个交易日内新仓风险预算减半，之后恢复常规预算。期间再次触发可重新暂停。累计净值、历史回撤和持仓不会清零。10% 是暂停触发值，账户全程回撤仍可能超过该值。
 
-盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
+用 `.venv/bin/python -m dss.platform_cli status` 查看暂停原因。升级前的人工暂停与全局手动停机不会自动解除。人工复核后可用 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"` 恢复账户风控。全局停机仍由 TradingGuard 独立控制。
+
+同日重复执行保留首次持久化报告，后续文件用 `attempt_日期_时间_标识` 命名。当次买卖列表只包含新增指令，`daily_fills` 供核对当日累计成交，勿重复跟单。运维日报优先读取原子更新的 `platform_latest_YYYYMMDD.json`，试运行不会更新它。
+
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟快照与标准线分开发布，标准线每批最多 1,000 只。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ```bash
 # 1. 交易日 14:30 运行，以下两个入口任选一个
@@ -469,6 +506,23 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 ```
 
 正常的 14:30 模拟会话应在 `data/reports/platform_daily_YYYYMMDD.json` 中看到 `run_kind=intraday`、`mode=paper` 和 `persisted=true`。核对 `quote_time`、`quote_coverage_pct` 与当日净值。没有新成交时检查 `blocked_by_data`、`risk_pause` 和 `failures`。盘后重跑会读取更新的行情，复盘时优先查看原始报告和账本快照。
+
+#### 绩效验证与周报
+
+每日仍在 14:30 运行原交易命令。账本沿用 v3，首次运行自动增加两张表。每个交易日按行情时间保留第一次有效的 14:30 模拟观察。收盘重跑、其他分钟、回放、历史补跑和行情阻断单独标记，试运行不写入。持仓的版本归属固定在买入时，退出决策另记当时的运行版本。历史缺少身份的仓位归入 `unknown`，不回填为当前版本。
+
+已有盘后命令 `.venv/bin/python scripts/generate_ops_report.py` 生成以下记录，无须增加定时任务。
+
+| 文件 | 核查内容 |
+|---|---|
+| `data/reports/ops_report_YYYYMMDD.md` | 账户汇总、14:30 分期表现、数据质量及预警 |
+| `data/reports/performance_YYYYMMDD.json` | 近 20、60、120 个有效观测日、累计、本周、本版本连续运行期及按买入版本归因的指标 |
+| `data/reports/performance_weekly_YYYY-Www.md` | 每个 ISO 周一份，随当周日报更新，补旧日报不会用早期结果覆盖后续周报 |
+| `data/validation/forward/<运行标识>/<起始日>.json` | 事前登记状态和连续运行期的首 60 个有效观测日，达到 60 日后固定窗口 |
+
+区间净损益包含已实现损益和浮盈亏变化。费用、滑点按发生日计，胜率、单笔期望和利润因子按已退出交易的双边扣费结果计。组合收益从上一观测点净值起算，首次观测从本金起算。分版本曲线按账户本金加该版本累计净贡献计算。跨版本残仓可能影响组合，周报保留开仓归属。沪深 300 价格指数仅用同起止点比较，缺期前基准时从首个共同观测点开始。基准缺失或样本不连续会标记缺口。
+
+**预警只供复核。** 完整窗口内至少 10 笔平仓、净亏损且利润因子小于 1 时提示走弱。少于 30 笔单独提示小样本。存在同版本历史对照时，净收益或回撤差异达到 5 个百分点、胜率差异达到 10 个百分点、平均仓位差异达到 20 个百分点或单笔期望差异达到 1 个百分点会提示偏差。日线与盘中取价时点不同，偏差不能直接解释为成交误差。既有账户风控独立执行，绩效模块没有启停和调仓权限。
 
 ### 6.3 分钟采集与独立辅助子系统
 
@@ -515,6 +569,54 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 
 ### 7.2 规范与架构文档
 
-- **OpenSpec 主规范** [openspec/specs/](openspec/specs/)（共 13 项规范，涵盖 `strategy-platform`、`data-quality`、`market-regime`、`portfolio-allocation`、`risk-management`、`trade-execution`、`backtest-validation` 等，可通过 `openspec validate --all` 校验）。
+- **OpenSpec 主规范** [openspec/specs/](openspec/specs/)（涵盖 `local-development`、`minute-market-data`、`short-term-rotation`、`strategy-platform`、`data-quality`、`market-regime`、`portfolio-allocation`、`risk-management`、`trade-execution`、`backtest-validation` 等，可通过 `OPENSPEC_TELEMETRY=0 openspec validate --all --strict` 校验）。
 - **OpenClaw 接入文档** [SKILL.md](SKILL.md)。
 - **本地内部文档（`docs/` 已在 `.gitignore` 中排除，仅保留在本地）** 架构决策记录 `docs/adr/0001~0005`、运维手册 `docs/platform-operations.md`、实盘上线检查清单 `docs/live-checklist.md`。
+
+### 7.3 本地开发与提交检查
+
+开发代理从 [AGENTS.md](AGENTS.md) 读取流程。先核对相关契约，行为变化先写 OpenSpec 与失败场景，完成后验证、同步并归档。纯文档修改只需检查格式和规范。OpenClaw 的 14:30 决策与分钟采集独立运行。
+
+开发环境使用第 6.1 节的 `.[dev]` 依赖及本地 OpenSpec CLI（本次验证版本 2.3.0）。Git 所在终端需要能从 PATH 找到 `openspec` 和 Node.js。新克隆需启用一次钩子。若已有自定义钩子，应将检查接入原流程，避免覆盖。
+
+```bash
+git config --get core.hooksPath
+# 确认没有其他 hooksPath 或自定义 .git/hooks 后执行
+git config --local core.hooksPath .githooks
+
+# 开发中检查当前工作区，或在提交前复查暂存快照
+.venv/bin/python scripts/local_review.py
+.venv/bin/python scripts/local_review.py --staged
+```
+
+| 提交范围 | 自动检查 |
+| --- | --- |
+| 仅 Markdown | 暂存差异格式、OpenSpec 严格校验 |
+| 代码、工具或配置 | 另检查 JSON、审查配置、Ruff 和分层 pytest |
+| 业务代码、业务脚本或生效配置 | 另要求同次暂存主规范、变更规范或分层回归测试 |
+| 策略执行代码、回放入口或策略清单 | 自动隔离回放 HEAD 与受检快照，登记试验和对照结果 |
+
+暂存检查从 Git 索引导出临时副本，未暂存的修复不会掩盖错误。副本不含忽略的 `.env` 和 `data/`，依赖旧交易池的测试会跳过。测试不包含根目录下的外部行情探测脚本。钩子只检查可自动判定的条件，不能判断测试是否充分，不能替代人工复核或收益对照。
+
+研发检查以 HEAD 为基线。交易实现变更验证默认启用清单，单独调整的 `config/strategies*.json` 也逐一验证。研究新策略时提供独立的候选清单，不修改日常启用状态。多次未提交的优化都与同一 HEAD 对照，所有不同试验均保留。仅工作区和提交检查会触发自动对照，日常交易不回测。
+
+自动检查用本地行情仓只读事务固定同一批数据。固定截至 2026-12-04 的 180 个交易日，前 120 日开发、后 60 日历史复核，各段以 10 万元重新开始。两版按相同日期、主板股票池和费用运行各自的交易及风控代码。遇到有停牌记录的缺价持仓，保留原有估值和交易限制。缺少数据或执行错误时报告验证未完成。业绩未通过只输出提示。双倍成本压力在相同成交上额外扣一次已计费用与滑点。
+
+试验记录写入 `data/validation/trials/`，对照结果见 `comparisons/<标识>/comparison.md` 与同目录 JSON。输入相同时可复用。手动单策略与组合研究另存 `research/`，不与自动验证混算。日常前向样本按 `references/` 的同版本事前登记对照。历史复核窗口已经见过，必须与前向结果分列。历史短窗口用于研发回归，正式评估仍要求跨年度、样本外、成本和过拟合验证。
+
+研究评价的持仓日下限为 60%，连续空仓上限为 20 日。缺少必要统计量、样本外、过拟合或压力测试证据不能通过。运行版本变更后单独观察，禁止按评价结果自动替换策略。详细规则见 [gates.py](dss/backtest/gates.py)。
+
+只在当前工作副本撤销钩子可用 `git config --local --unset core.hooksPath`（仅适用于当前值为 `.githooks` 的情况）。
+
+### 7.4 CodeRabbit CLI 托管审查
+
+开发代理在本地验证通过后按 [AGENTS.md](AGENTS.md) 主动审查代码变更。使用已登录的 CodeRabbit CLI（验证版本 0.9.9）和 [.coderabbit.yaml](.coderabbit.yaml) 中的项目规则。Git 钩子保持离线。远程 PR 自动审查关闭，不影响 CLI 主动审查。
+
+```bash
+# 示例，先核对从 HEAD 到工作区的差异，包含未暂存改动
+.venv/bin/python scripts/review_changes.py dss/platform_cli.py tests/test_application/test_platform_p0.py
+# 确认文件内容后联网送审
+.venv/bin/python scripts/review_changes.py --send dss/platform_cli.py tests/test_application/test_platform_p0.py
+```
+
+工具仅在临时 Git 仓库中放入选定文件及审查规则。托管服务可读取送审源码，请先排除凭据、数据、日志与无关改动。逐项判断发现并验证修复。额度、登录或连接异常须单独报告，不自动使用额外付费额度。日常决策与分钟采集不执行审查。

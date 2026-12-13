@@ -92,6 +92,11 @@ def test_strategy_backtest_buys_and_exits_t_plus_one():
     assert result.trades[0]["sell_date"] == "20260106"
     assert result.metrics["count"] == 1
     assert result.final_equity > 0
+    assert result.metrics["days"] == 3 and result.metrics["held_days"] == 1
+    assert result.metrics["longest_flat"] == 2
+    assert result.metrics["total_costs"] > 0
+    assert result.metrics["double_cost_net"] == pytest.approx(
+        result.metrics["net_pnl"] - result.metrics["total_costs"])
     assert result.cost_stress_positive in (True, False)
 
 

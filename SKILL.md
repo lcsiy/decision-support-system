@@ -18,6 +18,8 @@ compatibility: python>=3.10 (.venv/bin/python), tushare, pandas, numpy, python-d
 
 # 决策支持系统 v13（多策略交易平台）
 
+开发、重构或优化本项目时，先读取并遵循 [AGENTS.md](AGENTS.md)。日常交易决策、行情采集与报表任务按原命令运行，无需执行开发检查。
+
 ## 系统概述
 
 决策支持系统（DSS）是一个完全自包含的 A 股交易决策辅助系统。v13 起演进为 **DDD + 六边形端口/适配器多策略交易平台**，默认以 **`TRADING_MODE=paper`（无真实券商自动下单：产出每日人工参考决策 + 模拟成交持久化至 SQLite v3 账本）** 直接投入日常使用，供按日复盘与持续迭代。
@@ -35,9 +37,13 @@ compatibility: python>=3.10 (.venv/bin/python), tushare, pandas, numpy, python-d
 
 默认模拟账户本金为 10 万元，使用 `data/decisions.db`。本金与文件名独立。切换前的交易和净值保留在同库 `archive_*` 表，使用 `.venv/bin/python -m dss.platform_cli history --include-legacy` 查看历史平仓。旧记录不参与当前资金、持仓、风控与绩效计算。日常执行按当时报价模拟，原有费用和滑点仍计入成本。指定历史日期或本地仓回退至往日时，默认使用 `data/replays/YYYYMMDD/` 中的独立账本和报告。
 
-连续 5 笔净亏损或权益回撤达到 10% 时暂停新增仓位，继续处理退出。用 `.venv/bin/python -m dss.platform_cli status` 查看原因。人工复核决定恢复后，运行 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"`，系统记录原因并重新开始统计风控区间。
+模拟账户连续 5 笔扣费后亏损或本轮权益回撤达到 10% 时，只处理退出。触发日记为第 0 日。自第 5 个交易日起，数据有效且至少一个启用策略允许开仓时，系统记录恢复事件并重设本轮风控统计起点。恢复日起 5 个交易日内新仓风险预算减半，之后恢复常规预算。期间再次触发可重新暂停。累计净值、历史回撤和持仓不会清零。10% 是暂停触发值，账户全程回撤仍可能超过该值。
 
-盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
+用 `.venv/bin/python -m dss.platform_cli status` 查看暂停原因。升级前的人工暂停与全局手动停机不会自动解除。人工复核后可用 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"` 恢复账户风控。全局停机仍由 TradingGuard 独立控制。
+
+同日重复执行保留首次持久化报告，后续文件用 `attempt_日期_时间_标识` 命名。当次买卖列表只包含新增指令，`daily_fills` 供核对当日累计成交，勿重复跟单。运维日报读取最新持久化结果 `platform_latest_YYYYMMDD.json`。
+
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟快照与标准线分开发布，标准线每批最多 1,000 只。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ### 运行环境
 在项目根目录（`/home/administrator/.openclaw/workspace/skills/decision-support-system`）下使用项目虚拟环境 `.venv/bin/python` 执行：
@@ -123,6 +129,8 @@ LLM_DIRECTION_ENABLED=false
 
 ### 3. 运维日报与熔断控制（Kill Switch）
 
+沿用原有盘后日报任务。命令同时写入 `data/reports/performance_YYYYMMDD.json`，更新当周 `performance_weekly_YYYY-Www.md`，并在 `data/validation/forward/` 按版本留存前向验证进度。仅统计行情时点在 14:30 这一分钟的有效模拟观察，每日只计一次。日报和周报区分已平仓胜率与含浮盈亏的净收益，提示样本、成本、仓位、基准、走弱与回放偏差。仅转述报告，不能据此停用策略、清仓、改动风控或重复下单。定时任务无需运行研发检查。
+
 ```bash
 # 生成运维日报（输出 data/reports/ops_report_YYYYMMDD.md，供 Feishu/cron 推送）
 .venv/bin/python scripts/generate_ops_report.py --date $(date +%Y%m%d)
@@ -164,7 +172,7 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 | `size-switch-v1` | `size-switch-v1` | 1–5 日 | 模拟启用，权重 100% | 主板小市值轮动，风格持续走弱时转大盘低波 |
 | 其余策略 | — | — | 停用 | 用于历史比较及存量持仓复核 |
 
-10 万元全部纳入策略预算，单票不超过权益 20%，同时最多 3 只，每日最多 1 次新开仓，单笔计划止损风险不超过 0.8%。整手定仓后估算往返成本不得超过 0.30%。运行 `.venv/bin/python scripts/compare_active_short.py` 比较持续交易及日常风控暂停两种情况。日常模拟遇到账户暂停仍须人工复核。
+10 万元全部纳入策略预算，单票不超过权益 20%，同时最多 3 只，每日最多 1 次新开仓，单笔计划止损风险不超过 0.8%。整手定仓后估算往返成本不得超过 0.30%。运行 `.venv/bin/python scripts/compare_active_short.py` 比较持续交易及日常风控暂停两种情况。新增模拟暂停遵循交易日冷却及减半恢复规则。
 
 > 修改 `config/strategies.json` 的 `enabled` 即可启用或停用单个策略；每次运行都会计算并记录 `config_hash`。
 
@@ -190,7 +198,7 @@ decision-support-system/
 │   ├── data_layer/              # TushareBatchClient、本地仓 Warehouse、限流/缓存、fail-closed 宽度
 │   ├── ledger/                  # SQLite v3 账本（positions/orders/fills/decisions/equity_snapshots）
 │   ├── risk_management/         # 定仓（固定分数）、硬止损/移动止盈/时间止损
-│   ├── performance/             # 分策略 + 合并账户双口径绩效引擎
+│   ├── performance/             # 开仓版本、分期绩效、预警、周报和试验记录
 │   ├── backtest/                # 事件驱动回测、walk-forward、DSR/PBO、TrialRegistry、gates
 │   ├── controls/                # TradingGuard 与 Kill Switch 控制
 │   ├── governance/              # 审计日志、监控告警、ops_report 生成

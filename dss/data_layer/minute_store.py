@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from tempfile import TemporaryDirectory
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -18,6 +20,11 @@ CREATE TABLE IF NOT EXISTS minute_batches(
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS minute_runtime(
     day TEXT, slot TEXT, total_seconds REAL, requests INTEGER, bar_error TEXT,
+    PRIMARY KEY(day,slot)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS minute_bar_batches(
+    day TEXT, slot TEXT, expected INTEGER, current_count INTEGER, missing INTEGER,
+    missing_sample TEXT, requests INTEGER, written INTEGER, error TEXT,
     PRIMARY KEY(day,slot)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS minute_quotes(
@@ -82,11 +89,18 @@ class MinuteStore:
         with self.connect(write=True) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM minute_batches WHERE day=? AND slot=?", (day, slot)).fetchone():
+                db.execute("UPDATE minute_batches SET available_at=? WHERE day=? AND slot=? AND available_at='~pending'",
+                           (datetime.now().isoformat(timespec="microseconds"), day, slot))
                 return False
             db.executemany(INSERT, rows)
             db.execute("INSERT INTO minute_batches VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                       (day, slot, datetime.now().isoformat(timespec="microseconds"), source,
-                        len(rows), received, valid, fresh, requests, elapsed, json.dumps(problems)))
+                       (day, slot, "~pending", source, len(rows), received, valid, fresh,
+                        requests, elapsed, json.dumps(problems)))
+            db.commit()
+            # 数据事务完成后才能记录可用时间。未确认标记排序晚于任何 ISO 时点。
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE minute_batches SET available_at=? WHERE day=? AND slot=? AND available_at='~pending'",
+                       (datetime.now().isoformat(timespec="microseconds"), day, slot))
         return True
 
     def series(self, day, code, *, as_of=None, end=None):
@@ -133,10 +147,18 @@ class MinuteStore:
             return 0
         with self.connect(write=True) as db:
             db.execute("BEGIN IMMEDIATE")
-            stamp = datetime.now().isoformat(timespec="microseconds")
+            token = "~pending"
+            batch = list(rows)
             db.executemany("INSERT OR IGNORE INTO stock_bars VALUES(?,?,?,?,?,?,?,?,?,?)",
-                           ((*row, stamp) for row in rows))
-            return db.total_changes
+                           ((*row, token) for row in batch))
+            written = db.total_changes
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            stamp = datetime.now().isoformat(timespec="microseconds")
+            for day, slot in {(r[0], r[1]) for r in batch}:
+                db.execute("UPDATE stock_bars SET available_at=? WHERE day=? AND slot=? AND available_at LIKE '~%'",
+                           (stamp, day, slot))
+            return written
 
     def bars(self, day, *, as_of, code=None, slot=None):
         """标准一分钟 K 线。按股票取当日序列，或按结束分钟取市场截面。"""
@@ -156,12 +178,13 @@ class MinuteStore:
     def backup(self, destination):
         """在线备份包含已提交的 WAL 数据，生成可迁移单文件。"""
         path = Path(destination)
-        with path.open("xb"):
-            pass
-        with self.connect() as src, closing(sqlite3.connect(path)) as dst:
-            src.backup(dst)
-            if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise ValueError("分钟库备份校验失败")
+        with TemporaryDirectory(dir=path.parent) as temp:
+            staged = Path(temp) / "backup.db"
+            with self.connect() as src, closing(sqlite3.connect(staged)) as dst:
+                src.backup(dst)
+                if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("分钟库备份校验失败")
+            os.link(staged, path)  # 仅在目标不存在时原子发布
 
 
 def session_health(store, day, session):
@@ -175,7 +198,7 @@ def session_health(store, day, session):
     if store.path.exists():
         with store.connect() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='stock_bars'").fetchone():
-                bars = dict(db.execute("""SELECT slot,count(*) FROM stock_bars WHERE day=?
+                bars = dict(db.execute("""SELECT slot,count(*) FROM stock_bars WHERE day=? AND available_at NOT LIKE '~%'
                     AND slot BETWEEN ? AND ? GROUP BY slot""", (day, slots[1], slots[-1])))
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='minute_runtime'").fetchone():
                 runtime = {r["slot"]: r for r in db.execute(
@@ -192,7 +215,7 @@ def session_health(store, day, session):
         stats = runtime.get(row["slot"])
         return stats["total_seconds"] if stats else row["fetch_seconds"]
 
-    incomplete = [r["slot"] for r in batches if r["expected"] != r["received"]
+    incomplete = [r["slot"] for r in batches if r["available_at"].startswith("~") or r["expected"] != r["received"]
                   or r["universe_source"] == "warehouse" or duration(r) >= 60 or r["slot"] in bad_index
                   or (r["slot"] in runtime and runtime[r["slot"]]["bar_error"])
                   or r["fresh"] < .98 * r["expected"]

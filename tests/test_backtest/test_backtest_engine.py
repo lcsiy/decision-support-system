@@ -83,7 +83,9 @@ def test_gate_rejects_small_sample_and_negative_expectancy():
     ok, reasons = check_live_gate({"count": 120, "avg_pnl_pct": -0.1, "max_drawdown_pct": -10, "t_stat": 2.5}, paper_weeks=8)
     assert ok is False and any("期望" in r for r in reasons)
 
-    ok, reasons = check_live_gate({"count": 120, "avg_pnl_pct": 0.2, "max_drawdown_pct": -10, "t_stat": 2.5}, paper_weeks=8)
+    ok, reasons = check_live_gate({"count": 120, "avg_pnl_pct": 0.2, "max_drawdown_pct": -10, "t_stat": 2.5,
+            "net_pnl": 500, "dsr": .98, "pbo": .3, "days": 200, "held_days": 180, "longest_flat": 3,
+            "cost_stress_positive": True, "out_of_sample_positive": True}, paper_weeks=8)
     assert ok is True, reasons
 
 
@@ -102,7 +104,9 @@ def test_gate_rejects_low_dsr_high_pbo_and_cost_stress():
 def test_portfolio_gate_requires_every_strategy():
     from dss.backtest.gates import check_portfolio_gate
 
-    good = {"count": 120, "avg_pnl_pct": 0.2, "max_drawdown_pct": -10, "t_stat": 2.5}
+    good = {"count": 120, "avg_pnl_pct": 0.2, "max_drawdown_pct": -10, "t_stat": 2.5,
+            "net_pnl": 500, "dsr": .98, "pbo": .3, "days": 200, "held_days": 180, "longest_flat": 3,
+            "cost_stress_positive": True, "out_of_sample_positive": True}
     bad = {"count": 20, "avg_pnl_pct": -0.1, "max_drawdown_pct": -20, "t_stat": 0.5}
     ok, reasons = check_portfolio_gate({"a": good, "b": bad}, paper_weeks=8)
     assert ok is False

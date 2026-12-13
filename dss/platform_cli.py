@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import sys
 from datetime import datetime
 from dataclasses import asdict, replace
 from pathlib import Path
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +48,9 @@ from dss.governance.monitoring import Alert, write_alerts
 from dss.kernel.config import ConfigSnapshot, StrategyManifest, load_manifests
 from dss.kernel.registry import StrategyRegistry
 from dss.ledger.fees import FeeModel
-from dss.performance.metrics import PerformanceEngine
+from dss.performance.metrics import PerformanceEngine, balances_match, adjustment_value
+from dss.performance.identity import identity
+from dss.performance.observations import record_observation
 
 DEFAULT_MANIFEST_PATH = _PROJECT_ROOT / "config" / "strategies.json"
 
@@ -140,10 +144,17 @@ def _render_daily_markdown(payload: Dict[str, Any]) -> str:
         "",
         f"- 运行模式: `{mode}` | 落账本: `{'是' if persisted else '否 (dry-run/只读)'}` | 数据源: `{payload.get('data_source', 'unknown')}`",
         f"- 配置哈希: `{payload.get('config_hash', '')[:16]}` | 启用策略: {', '.join(payload.get('enabled_strategies', [])) or '无'}",
+        f"- 运行版本: `{payload.get('run_id', '')[:16]}`",
         f"- 市场状态: regime=`{regime.get('regime', 'unknown')}` | 战略分=`{regime.get('strategic_score', 0)}` | 宽度=`{regime.get('breadth_today', 0)}` | data_complete=`{regime.get('data_complete', False)}`",
     ]
+    if payload.get("performance_error"):
+        lines.append(f"- 绩效观察未完成，交易指令不变。{payload['performance_error']}")
     if payload.get("run_kind") == "backfill":
         lines.append("- 历史补跑，单独标记，不作为当时的实时成交证据。")
+    if payload.get("risk_multiplier", 1) < 1:
+        lines.append("- 风控恢复期，新开仓风险预算减半。")
+    if "daily_fills" in payload:
+        lines.append(f"- 当日累计成交 {len(payload['daily_fills'])} 笔，以下买卖仅为本次新增指令。")
     if payload.get("risk_pause"):
         action = "回测诊断组记录触发原因，继续交易" if payload.get("risk_observation_only") else "风控暂停新增仓位，仍复核卖出"
         lines.append(f"- {action}。{payload['risk_pause']}")
@@ -244,7 +255,9 @@ def run_platform_daily(
     """执行一次多策略平台日度循环，产出参考报告并按模式持久化模拟成交到账本 v3。"""
     registry, manifests, cfg_digest = load_strategy_registry(manifest_path)
     if replay is not None:
-        if not db_path or not report_dir or market_data is None or Path(db_path).resolve() == Path(Config.DB_PATH).resolve():
+        if (not db_path or not report_dir or market_data is None
+                or Path(db_path).resolve() == Path(Config.DB_PATH).resolve()
+                or Path(report_dir).resolve() == Path(Config.REPORT_DIR).resolve()):
             raise ValueError("回放必须使用独立账本、报告目录和行情源")
         if replay.registry:
             registry = replay.registry
@@ -270,7 +283,7 @@ def run_platform_daily(
             if latest:
                 resolved_date = latest
 
-        audit_dir = Config.AUDIT_DIR
+        audit_dir = Path(report_dir) if replay is not None else Config.AUDIT_DIR
         if replay is None and resolved_date != datetime.now().strftime("%Y%m%d"):
             # 包括 --no-sync 自动取到上一交易日的情况，避免补跑污染日常账户。
             backfill = Config.DATA_DIR / "replays" / resolved_date
@@ -287,7 +300,8 @@ def run_platform_daily(
         data_error = ""
         snapshot: Optional[MarketSnapshot] = None
         try:
-            snapshot = adapter.snapshot(resolved_date, datetime.now().isoformat(timespec="seconds"))
+            as_of = None if isinstance(adapter, PlatformMarketDataAdapter) else datetime.now().isoformat(timespec="seconds")
+            snapshot = adapter.snapshot(resolved_date, as_of)
         except DataUnavailable as exc:
             blocked_by_data = True
             data_error = str(exc)
@@ -310,8 +324,10 @@ def run_platform_daily(
             data_error = data_error or snapshot.index_state.get("error", "行情日期或完整性异常")
             if snapshot.trade_date != resolved_date:
                 snapshot = replace(snapshot, trade_date=resolved_date, features={})
+        run_id, definition = identity(manifests, registry, fees, ledger.initial_equity, replay)
         if persist:
             ledger.begin_cycle()
+            ledger.bind_version(resolved_date, run_id, definition)
         if persist and ledger.conn.execute(
                 "SELECT 1 FROM equity_snapshots WHERE snapshot_date>?", (resolved_date,)).fetchone():
             raise ValueError("不能向已有后续净值的账户回填交易，请使用独立回放账本")
@@ -325,15 +341,35 @@ def run_platform_daily(
         sell_service = OrderService(broker)
         cash_before = ledger.cash()
         snapshot = review_snapshot(snapshot, open_before, sessions)
-        marks = {p.ts_code: features.get(p.ts_code, {}).get("close") or ledger.latest_mark(p)
-                 for p in open_before}
-        stale = [p.ts_code for p in open_before if not features.get(p.ts_code, {}).get("close")]
+        marks, stale = {}, []
+        for pos in open_before:
+            quote = features.get(pos.ts_code, {})
+            try:
+                px = float(quote.get("close"))
+            except (ValueError, TypeError, OverflowError):
+                px = None
+            if quote.get("stale") or px is None or not math.isfinite(px) or px <= 0:
+                stale.append(pos.ts_code)
+                px = ledger.latest_mark(pos)
+            marks[pos.ts_code] = px
         if stale:
+            features = dict(features)
+            for code in stale:
+                features[code] = {**features.get(code, {}), "close": None, "stale": True}
+            snapshot = replace(snapshot, features=features)
             blocked_by_data = True
             data_error = data_error or "持仓缺少报价，沿用上次估值 " + ",".join(stale)
         ledger.restore_budgets(registry, resolved_date, sessions)
+        ratios = ledger.adjustment_ratios(open_before, features, resolved_date, persist)
+        # 风控用衔接后的成本价，成交及原始持仓仍按交易报价与实际买入股数。
+        adjusted = {}
+        for p in open_before:
+            ratio = ratios[p.position_id]
+            adjusted[p.position_id] = replace(p, entry_price=p.entry_price / ratio,
+                stop_price=p.stop_price / ratio if p.stop_price else None,
+                highest_price=p.highest_price / ratio if p.highest_price else None)
         review_runner = ReviewPositions(registry)
-        reviews = review_runner.run([p for p in open_before if p.strategy_id != "manual"], snapshot)
+        reviews = review_runner.run([p for p in adjusted.values() if p.strategy_id != "manual"], snapshot)
         review_by_pos = {(r.strategy_id, r.ts_code): r for r in reviews}
 
         sells: List[Dict[str, Any]] = []
@@ -346,7 +382,8 @@ def run_platform_daily(
             close_px = float(marks[pos.ts_code])
             hold_days = snapshot.index_state["trading_days_map"][pos.position_id]
             if persist:
-                ledger.update_open_position(pos.position_id, close_px, hold_days)
+                # 账本最高价与原始买入价同尺度，复核时统一除以累计衔接比。
+                ledger.update_open_position(pos.position_id, close_px * ratios[pos.position_id], hold_days)
             if pos.ts_code in stale:
                 continue
             rev = review_by_pos.get((pos.strategy_id, pos.ts_code))
@@ -371,7 +408,8 @@ def run_platform_daily(
                 exit_px = close_px
                 fee_info = fees.calculate(exit_px, pos.qty, "sell")
                 basis = pos.qty * pos.entry_price + ledger.buy_cost(pos.position_id)
-                proceeds = round(exit_px * pos.qty - fee_info["total_fees"], 2)
+                adjustment = adjustment_value(ratios[pos.position_id], pos.qty, exit_px)
+                proceeds = round(exit_px * pos.qty - fee_info["total_fees"] + adjustment, 2)
                 pnl_pct = round((proceeds - basis) / basis * 100, 4)
                 status_label = "filled_paper" if persist else "advisory_only"
                 if persist:
@@ -416,17 +454,28 @@ def run_platform_daily(
                     "entry_date": pos.entry_date,
                     "net_pnl": round(proceeds - basis, 2),
                     "proceeds": proceeds,
+                    "adjustment_pnl": adjustment,
                     "pnl_pct": pnl_pct,
                     "reason": rev.reason or "STRATEGY_EXIT",
                     "status": status_label,
                 })
 
-        portfolio = marked_portfolio(open_before, cash_before, marks, sells)
+        portfolio = marked_portfolio(list(adjusted.values()), cash_before, marks, sells)
+        adjustments = {p.position_id: adjustment_value(ratios[p.position_id], p.qty, marks[p.ts_code])
+                       for p in portfolio["positions"]}
+        portfolio["equity"] = round(portfolio["equity"] + sum(adjustments.values()), 2)
+        portfolio["position_adjustments"] = adjustments
         portfolio["strategy_decisions"] = strategy_decisions(registry, snapshot.index_state)
         portfolio["buy_cost"] = lambda px, qty: fees.calculate(px, qty, "buy")["total_fees"]
         portfolio["round_trip_pct"] = fees.round_trip_pct
         pause = ledger.risk_pause(resolved_date, portfolio["equity"], persist,
-                                  [] if persist else [s["net_pnl"] for s in sells])
+                                  [] if persist else [s["net_pnl"] for s in sells],
+                                  sessions=sessions,
+                                  automatic=(effective_mode == "paper" and not kill_active and
+                                             (not replay or not (replay.observe_pause or replay.sticky_pause))),
+                                  ready=not blocked_by_data and any(
+                                      d.allow_new for d in portfolio["strategy_decisions"].values()))
+        portfolio["risk_multiplier"] = ledger.risk_multiplier
         if kill_active:
             pause = "全局停机"
         kernel_mode = effective_mode if persist else "shadow"
@@ -525,8 +574,10 @@ def run_platform_daily(
         open_rows: List[Dict[str, Any]] = []
         for pos in open_after:
             feat = features.get(pos.ts_code, {})
-            mark_px = float(feat.get("close") or marks.get(pos.ts_code) or pos.entry_price)
-            mv = mark_px * pos.qty
+            mark_px = float(marks.get(pos.ts_code) or feat.get("close") or pos.entry_price)
+            ratio = ratios.get(pos.position_id, 1.)
+            adjustment = adjustment_value(ratio, pos.qty, mark_px)
+            mv = mark_px * pos.qty + adjustment
             gross_exposure += mv
             basis = pos.entry_price * pos.qty + ledger.buy_cost(pos.position_id)
             u_pnl = mv - basis
@@ -545,14 +596,16 @@ def run_platform_daily(
                 "stale": pos.ts_code in stale,
                 "net_pnl": round(u_pnl, 2),
                 "held_sessions": snapshot.index_state["trading_days_map"].get(pos.position_id, 0),
-                "stop_price": pos.stop_price,
+                "stop_price": pos.stop_price / ratio if pos.stop_price else None,
+                "adjustment_pnl": adjustment, "equivalent_qty": pos.qty * ratio,
                 "unrealized_pct": u_pct,
             })
 
         realized_pnl = ledger.realized_pnl(include_legacy=False)
         equity_after = round(cash_after + gross_exposure, 2)
         if persist:
-            if abs(ledger.initial_equity + realized_pnl + unrealized_pnl - equity_after) > .02:
+            expected = ledger.initial_equity + realized_pnl + unrealized_pnl
+            if not balances_match(expected, equity_after):
                 raise ValueError("成交现金流与账户盈亏不一致，检查初始本金和账本")
             ledger.record_daily_state(resolved_date, run_res["signals"] if not blocked_by_data else [], open_rows, {
                 sl.strategy_id: ledger.initial_equity * (1 - alloc.cash_buffer_pct) * sl.capital_weight
@@ -571,7 +624,7 @@ def run_platform_daily(
         perf = PerformanceEngine().from_ledger_by_strategy(ledger.conn, initial_equity=ledger.initial_equity)
         if persist:
             attributed = sum(v.metrics.get("net_pnl", 0) for v in perf.by_strategy.values())
-            if abs(attributed + ledger.initial_equity - equity_after) > .02:
+            if not balances_match(attributed + ledger.initial_equity, equity_after):
                 raise ValueError("分策略净盈亏与账户权益不一致")
         by_strategy_metrics = {
             sid: rep.metrics for sid, rep in perf.by_strategy.items()
@@ -588,6 +641,7 @@ def run_platform_daily(
             "persisted": persist,
             "kill_switch_active": kill_active,
             "risk_pause": pause,
+            "risk_multiplier": ledger.risk_multiplier,
             "risk_observation_only": bool(replay and replay.observe_pause),
             "data_as_of": snapshot.as_of,
             "run_kind": ("replay" if replay else "backfill" if resolved_date != datetime.now().strftime("%Y%m%d")
@@ -601,6 +655,8 @@ def run_platform_daily(
             "correlation_pairs": len(run_res["portfolio"].get("correlations", {})),
             "performance": perf.combined.metrics,
             "config_hash": cfg_digest,
+            "run_id": run_id,
+            "strategy_versions": definition["enabled"],
             "enabled_strategies": [s.metadata.strategy_id for s in registry.enabled()],
             "data_source": snapshot.source,
             "blocked_by_data": blocked_by_data,
@@ -623,7 +679,16 @@ def run_platform_daily(
 
         out_dir = Path(report_dir or Config.REPORT_DIR)
         out_dir.mkdir(parents=True, exist_ok=True)
+        if persist and replay is None:
+            payload["daily_fills"] = [dict(r) for r in ledger.conn.execute(
+                """SELECT ts_code, strategy_id, side, fill_price, fill_qty FROM fills
+                WHERE replace(substr(fill_time,1,10),'-','')=? ORDER BY rowid""", (resolved_date,))]
         if persist:
+            try:
+                record_observation(ledger.conn, payload, sessions)
+            except (ValueError, TypeError, ArithmeticError) as exc:
+                # 观察失败不能撤销合规的模拟成交。交易和净值的强制对账已在上方完成。
+                payload["performance_error"] = str(exc)
             audit = dict(payload, features=snapshot.features if replay is None else {},
                          policy={sid: d.to_audit() if hasattr(d.snapshot, "input_hash_payload")
                                  else d.label for sid, d in portfolio["strategy_decisions"].items()})
@@ -638,13 +703,21 @@ def run_platform_daily(
         md_text = _render_daily_markdown(payload)
         md_path = out_dir / f"platform_daily_{resolved_date}.md"
         json_path = out_dir / f"platform_daily_{resolved_date}.json"
-        if json_path.exists() and (not persist or blocked_by_data or payload["run_kind"] == "backfill") and json.loads(
-                json_path.read_text(encoding="utf-8")).get("persisted"):
-            suffix = datetime.now().strftime("%H%M%S%f")
+        if json_path.exists() and json.loads(json_path.read_text(encoding="utf-8")).get("persisted"):
+            suffix = datetime.now().strftime("%H%M%S%f") + "_" + uuid4().hex[:8]
             md_path = out_dir / f"attempt_{resolved_date}_{suffix}.md"
             json_path = md_path.with_suffix(".json")
         md_path.write_text(md_text, encoding="utf-8")
-        json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+        content = json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
+        json_path.write_text(content, encoding="utf-8")
+        if persist and replay is None:
+            latest = out_dir / f"platform_latest_{resolved_date}.json"
+            temporary = latest.with_suffix(f".{uuid4().hex}.tmp")
+            try:
+                temporary.write_text(content, encoding="utf-8")
+                temporary.replace(latest)
+            finally:
+                temporary.unlink(missing_ok=True)
         payload["report_md"] = str(md_path)
         payload["report_json"] = str(json_path)
         payload["markdown"] = md_text

@@ -106,7 +106,7 @@ def test_collector_tracks_committed_intraday_decisions(tmp_path):
         db.close()
 
 
-def test_only_new_current_dated_quotes_count_as_writes(tmp_path):
+def test_only_new_current_dated_quotes_count_as_writes(tmp_path, monkeypatch):
     from datetime import datetime
     from types import SimpleNamespace
     from dss.interface_layer.minute_collector import MinuteCollector, HotStock
@@ -116,8 +116,15 @@ def test_only_new_current_dated_quotes_count_as_writes(tmp_path):
     init_db(cfg.DB_PATH).close()
     collector = MinuteCollector(cfg)
     collector.stock_list = [HotStock("000001.SZ", "A"), HotStock("000002.SZ", "B")]
-    today = datetime.now().strftime("%Y-%m-%d")
-    row = dict(code="000001", date=today, time=datetime.now().strftime("%H:%M:%S"),
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 11, 14, 30, 59)
+
+    monkeypatch.setattr("dss.interface_layer.minute_collector.datetime", FixedClock)
+    monkeypatch.setattr("dss.data_layer.minute_feed.datetime", FixedClock)
+    today = FixedClock.now().strftime("%Y-%m-%d")
+    row = dict(code="000001", date=today, time="14:30:08",
                price=10, pre_close=9, volume=100, open=9.5, high=10, low=9, amount=970)
     stale = dict(row, code="000002", date="2000-01-01")
     collector.pro = SimpleNamespace(rt_min=lambda **kwargs: pd.DataFrame())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from math import isfinite
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -39,6 +40,14 @@ def _latest_table_date(warehouse: Warehouse, table: str, col: str = "trade_date"
         return None
 
 
+def fresh_quote(q, day, cutoff):
+    try:
+        stamp = datetime.strptime(str(q["date"]).replace("-", "") + " " + q["time"], "%Y%m%d %H:%M:%S")
+    except (KeyError, ValueError, TypeError):
+        return False
+    return stamp.strftime("%Y%m%d") == day and 0 <= (cutoff - stamp).total_seconds() <= 60
+
+
 def trailing_correlations(rows, codes):
     if rows.empty or "pct_chg" not in rows:
         return {}
@@ -58,7 +67,9 @@ class PlatformMarketDataAdapter:
         *,
         sync_missing: bool = True,
         lookback_days: int = 400,
+        clock=None,
     ):
+        self.clock = clock or datetime.now
         self.warehouse = warehouse
         self.batch_client = batch_client
         self.sync_missing = bool(sync_missing)
@@ -78,7 +89,7 @@ class PlatformMarketDataAdapter:
                 amount=float(row.get("amount", 0) or 0),
                 pct_chg=float(row.get("pct_chg", 0) or 0),
                 source=source,
-                adjustment="none",
+                adjustment="reference_link",
                 as_of=as_of,
                 is_synthetic=is_synthetic,
                 ts_code=str(row.get("ts_code", "")),
@@ -184,7 +195,7 @@ class PlatformMarketDataAdapter:
             as_of=as_of,
             trade_date=trade_date,
             source="warehouse",
-            adjustment="none",
+            adjustment="reference_link",
             is_intraday=False,
             bars=bars,
             index_state=state,
@@ -197,6 +208,7 @@ class PlatformMarketDataAdapter:
         trade_date: str,
         as_of: str,
         codes: Optional[Sequence[str]] = None,
+        live_clock=False,
     ) -> MarketSnapshot:
         """14:30 盘中实时合成：关键实时数据失败直接抛 DataUnavailable，不回退 T-1。"""
         if self.batch_client is None:
@@ -223,6 +235,12 @@ class PlatformMarketDataAdapter:
             raise DataUnavailable("realtime_price", "no main-board codes available")
 
         quotes = self.batch_client.realtime_quotes(target_codes)
+        cutoff = pd.Timestamp(as_of)
+        if cutoff.tzinfo:
+            cutoff = cutoff.tz_convert("Asia/Shanghai").tz_localize(None)
+        if live_clock:
+            cutoff = pd.Timestamp(self.clock())
+
         # 校验实时行情日期新鲜度：非交易日/开盘前可能返回前一交易日快照，必须 fail-closed
         valid = {}
         requested = set(target_codes)
@@ -230,10 +248,10 @@ class PlatformMarketDataAdapter:
             if code not in requested:
                 continue
             try:
-                if (normalize_date(q.get("date")) == trade_date and float(q.get("price") or 0) > 0
-                        and float(q.get("pre_close") or 0) > 0):
+                if (fresh_quote(q, trade_date, cutoff)
+                        and all(0 < float(q.get(k) or 0) < float("inf") for k in ("price", "pre_close"))):
                     valid[code] = q
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
         if not valid or len(valid) < len(requested) * 0.95:
             raise DataUnavailable("realtime_price", f"当日报价覆盖不足 {len(valid)}/{len(requested)}")
@@ -244,12 +262,26 @@ class PlatformMarketDataAdapter:
 
         # 注意：ts.get_realtime_quotes 查询上证指数必须传 "sh000001"，传 "000001.SH" 截断为 "000001" 会拿到平安银行
         idx_quotes = self.batch_client.realtime_quotes(["sh000001"])
-        sh_q = idx_quotes.get("sh000001") or idx_quotes.get("000001.SH") or next(iter(idx_quotes.values()), None)
-        if not sh_q or float(sh_q.get("price", 0) or 0) <= 500.0:
+        try:
+            bench = self.batch_client.realtime_quotes(["sh000300"])
+        except DataUnavailable:
+            bench = {}
+        if live_clock:
+            cutoff = pd.Timestamp(self.clock())
+            as_of = cutoff.isoformat(timespec="seconds")
+            if any(not fresh_quote(q, trade_date, cutoff) for q in quotes.values()):
+                raise DataUnavailable("realtime_price", "等待指数时股票报价过期，请重试")
+        sh_q = idx_quotes.get("sh000001") or idx_quotes.get("000001.SH") or idx_quotes.get("000001")
+        try:
+            sh_price = float((sh_q or {}).get("price") or 0)
+            sh_pre = float((sh_q or {}).get("pre_close") or 0)
+        except (TypeError, ValueError, OverflowError):
+            sh_price = sh_pre = 0
+        if not isfinite(sh_price) or sh_price <= 500.0 or not isfinite(sh_pre) or sh_pre <= 0:
             raise DataUnavailable("realtime_index", "sh000001 realtime quote unavailable or invalid")
 
-        if sh_q.get("date") and normalize_date(sh_q["date"]) != trade_date:
-            raise DataUnavailable("realtime_index", "指数报价日期不一致")
+        if not fresh_quote(sh_q, trade_date, cutoff):
+            raise DataUnavailable("realtime_index", "指数报价过期或时点不符")
 
         # 组装当日合成日线（仅在内存，不污染历史 daily 表）
         synth_rows: List[Dict[str, Any]] = []
@@ -340,8 +372,6 @@ class PlatformMarketDataAdapter:
         if idx_df is None or idx_df.empty:
             raise DataUnavailable("index_daily", "warehouse index_daily empty for 000001.SH")
         idx_df = idx_df[idx_df["trade_date"].astype(str) < trade_date].sort_values("trade_date").tail(259)
-        sh_price = float(sh_q["price"])
-        sh_pre = float(sh_q.get("pre_close") or sh_price)
         idx_today = pd.DataFrame([{
             "trade_date": trade_date,
             "ts_code": "000001.SH",
@@ -384,10 +414,10 @@ class PlatformMarketDataAdapter:
             "snapshot": snap,
         }
         try:
-            bench = self.batch_client.realtime_quotes(["sh000300"])
-            quote = bench.get("sh000300") or bench.get("000300.SH") or next(iter(bench.values()), {})
-            if quote.get("date") and normalize_date(quote["date"]) == trade_date:
-                state["benchmark_close"] = float(quote["price"])
+            quote = bench.get("sh000300") or bench.get("000300.SH") or bench.get("000300", {})
+            if fresh_quote(quote, trade_date, cutoff):
+                value = float(quote["price"])
+                state["benchmark_close"] = value if isfinite(value) and value > 0 else None
         except (DataUnavailable, KeyError, ValueError, TypeError):
             state["benchmark_close"] = None
         features = {str(r["ts_code"]): row_to_features(r) for _, r in today_panel.iterrows()}
@@ -399,7 +429,7 @@ class PlatformMarketDataAdapter:
             as_of=as_of,
             trade_date=trade_date,
             source="realtime",
-            adjustment="none",
+            adjustment="reference_link",
             is_intraday=True,
             bars=bars,
             index_state=state,
@@ -416,15 +446,17 @@ class PlatformMarketDataAdapter:
         codes: Optional[Sequence[str]] = None,
     ) -> MarketSnapshot:
         target = normalize_date(trade_date)
-        as_of = as_of or datetime.now().isoformat(timespec="seconds")
-
+        now = self.clock()
+        live_clock = as_of is None
+        as_of = as_of or now.isoformat(timespec="seconds")
+        intraday = target == normalize_date(as_of) and "T" in as_of and as_of.split("T")[1][:5] < "15:00"
         if self.sync_missing and self.batch_client is not None:
-            intraday = target == normalize_date(as_of) and "T" in as_of and as_of.split("T")[1][:5] < "16:00"
-            completed = (pd.Timestamp(target) - pd.Timedelta(days=1)).strftime("%Y%m%d") if intraday else target
+            pending = target == normalize_date(as_of) and "T" in as_of and as_of.split("T")[1][:5] < "16:00"
+            completed = (pd.Timestamp(target) - pd.Timedelta(days=1)).strftime("%Y%m%d") if pending else target
             self.sync_up_to(completed)
         self.check_history(target)
 
-        if self.warehouse.has("daily", "trade_date", target):
+        if not intraday and self.warehouse.has("daily", "trade_date", target):
             if not self.warehouse.conn.execute(
                     "SELECT 1 FROM index_daily WHERE ts_code='000001.SH' AND trade_date=?", (target,)).fetchone():
                 raise DataUnavailable("index_daily", "当日指数缺失")
@@ -432,7 +464,7 @@ class PlatformMarketDataAdapter:
                 raise DataUnavailable("breadth", "当日宽度缺失")
             return self._snapshot_from_warehouse(target, as_of=as_of, codes=codes)
 
-        return self._snapshot_intraday(target, as_of=as_of, codes=codes)
+        return self._snapshot_intraday(target, as_of=as_of, codes=codes, live_clock=live_clock)
 
     def realtime_quotes(self, codes: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         if self.batch_client is None:

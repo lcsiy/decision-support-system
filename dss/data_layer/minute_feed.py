@@ -1,4 +1,5 @@
 """沪深主板与指数分批取价。相同数字代码的指数和股票在不同请求中解析。"""
+import json
 import sqlite3
 import time
 from collections import Counter
@@ -28,11 +29,11 @@ def universe(config, day, *, probe=False):
         try:
             cal = pro.trade_cal(exchange="SSE", start_date=day, end_date=day)
             opened = int(cal.loc[cal.cal_date.astype(str) == day, "is_open"].iloc[0])
-        except Exception:
+        except Exception as exc:
             with closing(sqlite3.connect(warehouse, uri=True)) as db:
                 row = db.execute("SELECT is_open FROM trade_cal WHERE cal_date=?", (day,)).fetchone()
             if not row:
-                raise RuntimeError("无法确认当日交易日历")
+                raise RuntimeError("无法确认当日交易日历") from exc
             opened = int(row[0])
         if not opened:
             return [], "closed"
@@ -91,7 +92,8 @@ def normalize(row, day, sampled, *, probe=False):
         return data, "invalid"
 
 
-def collect(store, client, codes, day, slot, source, *, probe=False, clock=datetime.now):
+def collect(store, client, codes, day, slot, source, *, probe=False, clock=None):
+    clock = clock or datetime.now
     started = time.monotonic()
     instruments = [(c, "stock") for c in codes] + [(c, "index") for c in INDICES]
     pending = instruments
@@ -139,43 +141,60 @@ def collect(store, client, codes, day, slot, source, *, probe=False, clock=datet
                 total_seconds=round(time.monotonic()-started, 4), saved=saved)
 
 
-def fetch_stock_bars(store, pro, codes, day, slot):
-    """一轮最多一次 rt_min。只接收同日、已结束的本分钟或上一分钟，禁止向前填充。"""
+def fetch_stock_bars(store, pro, codes, day, slot, *, deadline=None):
+    """每批不超过 1000 只。只接收同日、已结束的本分钟或上一分钟，禁止向前填充。"""
     if slot in ("09:30", "13:00"):
         return dict(expected=0, written=0, requests=0)
     started = time.monotonic()
-    result = dict(expected=len(codes), written=0, requests=1)
+    result = dict(expected=len(codes), written=0, requests=0)
+    rows = {}
+    for offset in range(0, len(codes), 1000):
+        if deadline is not None and time.monotonic() >= deadline:
+            result["error"] = "deadline"
+            break
+        batch = codes[offset:offset+1000]
+        result["requests"] += 1
+        try:
+            frame = pro.rt_min(ts_code=",".join(batch), freq="1MIN")
+            _parse_bars(frame, set(batch), day, slot, rows)
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+    current = {code for stamp, code in rows if stamp == slot}
+    result.update(current=len(current), missing=len(set(codes)-current),
+                  missing_sample=sorted(set(codes)-current)[:20])
     try:
-        frame = pro.rt_min(ts_code=",".join(codes), freq="1MIN")
-        valid = set(codes)
-        rows = {}
-        hh, mm = map(int, slot.split(":"))
-        minute = hh * 60 + mm
-        for r in frame.itertuples(index=False):
-            when = str(r.time)
-            stamp = when[11:16]
-            if (r.ts_code not in valid or when[:10].replace("-", "") != day
-                    or not ("09:30" < stamp <= "11:30" or "13:00" < stamp <= "15:00")
-                    or when[16:] != ":00"):
-                continue
-            if not 0 <= minute - (int(stamp[:2])*60 + int(stamp[3:])) <= 1:
-                continue
-            try:
-                values = tuple(map(float, (r.open, r.high, r.low, r.close, r.vol, r.amount)))
-            except (TypeError, ValueError):
-                continue
-            o, h, l, c, vol, amount = values
-            if (not all(map(isfinite, values)) or min(vol, amount) < 0
-                    or not 0 < l <= min(o, c) <= max(o, c) <= h):
-                continue
-            rows[stamp, r.ts_code] = (day, stamp, r.ts_code, *values)
-        result["current"] = sum(t == slot for t, _ in rows)
         result["written"] = store.publish_bars(rows.values())
     except Exception as exc:
-        # 不打印带凭据的请求内容，不因独立的分钟线接口故障中断报价采集。
         result["error"] = type(exc).__name__
     result["seconds"] = round(time.monotonic()-started, 4)
     return result
+
+
+def _parse_bars(frame, valid, day, slot, rows):
+    hh, mm = map(int, slot.split(":"))
+    minute = hh * 60 + mm
+    for r in frame.itertuples(index=False):
+        when = str(r.time)
+        try:
+            tick = datetime.strptime(when, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        stamp = tick.strftime("%H:%M")
+        if (r.ts_code not in valid or tick.strftime("%Y%m%d") != day
+                or not ("09:30" < stamp <= "11:30" or "13:00" < stamp <= "15:00")
+                or tick.second != 0):
+            continue
+        if not 0 <= minute - (tick.hour * 60 + tick.minute) <= 1:
+            continue
+        try:
+            values = tuple(map(float, (r.open, r.high, r.low, r.close, r.vol, r.amount)))
+        except (TypeError, ValueError):
+            continue
+        o, h, l, c, vol, amount = values
+        if (not all(map(isfinite, values)) or min(vol, amount) < 0
+                or not 0 < l <= min(o, c) <= max(o, c) <= h):
+            continue
+        rows[stamp, r.ts_code] = (day, stamp, r.ts_code, *values)
 
 
 def collect_minute(store, client, pro, codes, day, slot, source, *, probe=False):
@@ -183,12 +202,19 @@ def collect_minute(store, client, pro, codes, day, slot, source, *, probe=False)
     # 先确保报价可查询，再请求标准线。故障时仍为下一轮留时间。
     result = collect(store, client, codes, day, slot, source, probe=probe)
     if result["saved"] and time.monotonic()-started < 49:
-        result["bars"] = fetch_stock_bars(store, pro, codes, day, slot)
+        result["bars"] = fetch_stock_bars(store, pro, codes, day, slot, deadline=started+52)
     result["total_seconds"] = round(time.monotonic()-started, 4)
     if result["saved"]:
         bars = result.get("bars", {})
+        expected = 0 if slot in ("09:30", "13:00") else len(codes)
+        missing = bars.get("missing", expected)
+        error = bars.get("error") if bars else "deadline"
         with store.connect(write=True) as db:
+            db.execute("INSERT INTO minute_bar_batches VALUES(?,?,?,?,?,?,?,?,?)",
+                       (day, slot, expected, bars.get("current", 0), missing,
+                        json.dumps(bars.get("missing_sample", codes[:20] if missing else [])),
+                        bars.get("requests", 0), bars.get("written", 0), error))
             db.execute("INSERT INTO minute_runtime VALUES(?,?,?,?,?)",
                        (day, slot, result["total_seconds"], result["requests"] + bars.get("requests", 0),
-                        bars.get("error") if bars else "deadline"))
+                        error or ("partial" if missing else None)))
     return result

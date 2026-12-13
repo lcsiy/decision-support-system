@@ -404,15 +404,19 @@ def test_platform_market_data_intraday_uses_sh000001_and_carries_st_mcap(tmp_pat
 
         class _FakeBatch:
             def __init__(self, quote_date):
+                self.quote_time = "14:30:05"
                 self.quote_date = quote_date
+                self.index_pre_close = 3330.0
 
             def realtime_quotes(self, codes):
                 seen_calls.append(list(codes))
+                if codes == ["sh000300"]:
+                    return {"000300": {"date": self.quote_date, "time": "14:30:08", "price": 4200.0}}
                 if codes == ["sh000001"]:
-                    return {"sh000001": {"price": 3350.0, "pre_close": 3330.0, "open": 3335.0, "high": 3360.0, "low": 3325.0}}
+                    return {"sh000001": {"date": self.quote_date, "time": "14:30:05", "price": 3350.0, "pre_close": self.index_pre_close, "open": 3335.0, "high": 3360.0, "low": 3325.0}}
                 return {
-                    "000001.SZ": {"date": self.quote_date, "time": "14:30:05", "name": "平安银行", "price": 12.0, "pre_close": 11.5, "open": 11.6, "high": 12.1, "low": 11.5, "volume": 20000000, "amount": 2.4e8},
-                    "000002.SZ": {"date": self.quote_date, "name": "ST测试", "price": 11.0, "pre_close": 11.1, "open": 11.1, "high": 11.2, "low": 10.9, "volume": 10000000, "amount": 1.1e8},
+                    "000001.SZ": {"date": self.quote_date, "time": self.quote_time, "name": "平安银行", "price": 12.0, "pre_close": 11.5, "open": 11.6, "high": 12.1, "low": 11.5, "volume": 20000000, "amount": 2.4e8},
+                    "000002.SZ": {"date": self.quote_date, "time": self.quote_time, "name": "ST测试", "price": 11.0, "pre_close": 11.1, "open": 11.1, "high": 11.2, "low": 10.9, "volume": 10000000, "amount": 1.1e8},
                 }
 
         # 1. 盘中日期匹配（显式使用带连字符的 ISO 时间戳，回归验证 YYYYMMDD vs ISO-8601 比较）：
@@ -427,6 +431,24 @@ def test_platform_market_data_intraday_uses_sh000001_and_carries_st_mcap(tmp_pat
         assert snap.features["000001.SZ"]["total_mv"] == 1e10
         assert snap.features["000001.SZ"]["is_st"] is False
         assert snap.features["000002.SZ"]["is_st"] is True
+        assert not snap.index_state.get("benchmark_close")
+        # 显式时点不向前移动。实时采集使用所有请求完成后的时间。
+        from datetime import datetime, timedelta
+        start = datetime.fromisoformat(iso_as_of)
+        steps = iter([start, start, start + timedelta(seconds=1)])
+        live = PlatformMarketDataAdapter(wh, batch_client=_FakeBatch(today),
+                                         sync_missing=False, lookback_days=140, clock=lambda: next(steps))
+        assert live.snapshot(today).index_state["benchmark_close"] == 4200.0
+
+        for invalid in ("09:31:00", "14:30:08", None):
+            adapter.batch_client.quote_time = invalid
+            with pytest.raises(DataUnavailable, match="覆盖不足"):
+                adapter.snapshot(today, iso_as_of)
+        adapter.batch_client.quote_time = "14:30:05"
+        for invalid in (float("nan"), float("inf"), 0, None):
+            adapter.batch_client.index_pre_close = invalid
+            with pytest.raises(DataUnavailable, match="sh000001"):
+                adapter.snapshot(today, iso_as_of)
 
         # 2. 非交易日/开盘前旧日期实时快照：必须 fail-closed 抛 DataUnavailable
         stale_adapter = PlatformMarketDataAdapter(wh, batch_client=_FakeBatch(hist_dates[-1]), sync_missing=False, lookback_days=140)
@@ -477,10 +499,10 @@ def test_run_platform_daily_intraday_end_to_end_with_real_adapter(tmp_path):
         class _RealtimeBatch:
             def realtime_quotes(self, codes):
                 if codes == ["sh000001"]:
-                    return {"sh000001": {"price": 3350.0, "pre_close": 3330.0, "open": 3335.0, "high": 3360.0, "low": 3325.0}}
+                    return {"sh000001": {"date": today, "time": datetime.now().strftime("%H:%M:%S"), "price": 3350.0, "pre_close": 3330.0, "open": 3335.0, "high": 3360.0, "low": 3325.0}}
                 return {
                     "000001.SZ": {
-                        "date": today, "name": "平安银行", "price": 11.8, "pre_close": 11.5,
+                        "date": today, "time": datetime.now().strftime("%H:%M:%S"), "name": "平安银行", "price": 11.8, "pre_close": 11.5,
                         "open": 11.6, "high": 11.9, "low": 11.5, "volume": 20000000, "amount": 2.4e8,
                     }
                 }

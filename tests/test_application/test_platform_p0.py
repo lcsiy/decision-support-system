@@ -189,7 +189,7 @@ def test_intraday_coverage_uses_requested_active_stocks(tmp_path):
 
     def missing_batch(codes):
         assert set(codes) == {"000001.SZ", "000002.SZ"}
-        return {"000001.SZ": {"price": 10, "pre_close": 10, "date": "20261207"}}
+        return {"000001.SZ": {"price": 10, "pre_close": 10, "date": "20261207", "time": "14:30:00"}}
 
     client.realtime_quotes = missing_batch
     adapter = PlatformMarketDataAdapter(wh, client, sync_missing=False)
@@ -219,3 +219,38 @@ def test_archived_history_does_not_change_current_account(tmp_path):
         ledger.finish_cycle()
     finally:
         ledger.close()
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -1.0])
+def test_invalid_position_mark_blocks_entry(tmp_path, invalid):
+    snaps = _make_snapshots()
+    first = run(tmp_path, snaps)
+    symbol = first["open_positions"][0]["ts_code"]
+    snaps["20261208"].features[symbol]["close"] = invalid
+    result = run(tmp_path, snaps, "20261208")
+    assert result["blocked_by_data"] and not result["buys"]
+    assert any(p["ts_code"] == symbol and p["stale"] for p in result["open_positions"])
+    assert not any(p["ts_code"] == symbol for p in result["sells"])
+
+
+def test_per_strategy_limits_and_adjusted_exposure_without_sleeves():
+    from types import SimpleNamespace
+    from dss.domain.models import Position
+
+    strategy = GoodStrategy()
+    strategy.metadata = replace(strategy.metadata, risk_profile={"max_positions": 1})
+    alloc = AllocateCapital(registry_with(strategy))
+    alloc.max_positions_per_strategy = 3
+    batch = SignalBatch("20260105", snapshot(), [
+        Signal("good", code, SignalAction.BUY, "20260105", .9, 10, 9.5, sleeve_id="momentum")
+        for code in ("A", "B")
+    ])
+    portfolio = dict(equity=100000, cash=100000)
+    result = alloc.run(batch, portfolio)
+    assert len(result.intents) == 1 and result.rejections[0].reason == "strategy_position_limit"
+    policy = SimpleNamespace(allow_new=True, exposure_cap=.05, size_multiplier=1.)
+    portfolio.update(strategy_decisions={"good": policy})
+    assert alloc.run(batch, portfolio).intents[0].qty == 500
+    portfolio.update(positions=[Position("p", "other", "other", "X", 400, 10, "20260101")],
+                     prices={"X": 10}, position_adjustments={"p": 1000})
+    assert not alloc.run(batch, portfolio).intents

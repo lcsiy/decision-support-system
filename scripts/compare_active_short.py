@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dss.backtest.replay import Replay
+from dss.performance.trials import record_scenario
 from scripts.replay_portfolio import run
 from scripts.summarize_replay import summarize, write_results
 
@@ -44,6 +45,9 @@ def scenarios(dest):
     for name in ("old", "new", "switch"):
         groups[name + "_tax"] = replace(groups[name], historical_fees=True)
         groups[name + "_pause"] = replace(groups[name], observe_pause=False)
+    groups["switch_sticky"] = replace(groups["switch_pause"], sticky_pause=True)
+    groups["switch_tax_pause"] = replace(groups["switch_pause"], historical_fees=True)
+    groups["sized_pause"] = replace(groups["sized"], observe_pause=False)
     # 第一轮淘汰的组合只在开发期及扩展期重放，避免用留出集再次选参。
     new["strategies"][0]["enabled"] = False
     size = new["strategies"][1]
@@ -64,7 +68,9 @@ def scenarios(dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--windows", nargs="+", choices=WINDOWS, default=list(WINDOWS))
-    parser.add_argument("--research", action="store_true", help="一并重放被淘汰的开发期方案")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--review", action="store_true", help="复核四组组合及自动恢复、旧暂停与历史费率")
+    options.add_argument("--research", action="store_true", help="一并重放被淘汰的开发期方案")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     dest = args.out or Path(tempfile.mkdtemp(prefix="dss-active-"))
@@ -77,11 +83,18 @@ def main():
     for window in args.windows:
         directory = dest / window
         selected = {k: v for k, v in groups.items()
-                    if k.split("_")[0] in {"old", "sized", "switch"}
-                    or (args.research and window != "holdout")}
+                    if k not in {"switch_sticky", "switch_tax_pause", "sized_pause"}
+                    and (k.split("_")[0] in {"old", "sized", "switch"}
+                         or (args.research and window != "holdout"))}
+        if args.review:
+            selected = {name: groups[name] for name in (
+                "old", "sized", "new", "switch", "old_pause", "sized_pause",
+                "new_pause", "switch_pause", "switch_sticky", "switch_tax_pause")}
         run(*WINDOWS[window], 120, 100_000, directory, selected)
         for name in selected:
+            offset = len(output[0])
             summarize(directory / name, name, 100_000, *output)
+            record_scenario(ROOT/"data/validation", name, window, selected[name], output[0][offset:])
         write_results(dest, output)
 
 

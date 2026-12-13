@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dss.backtest.replay import Replay
+from dss.performance.trials import record_scenario
 from scripts.replay_portfolio import run
 from scripts.summarize_replay import summarize, write_results
 
@@ -71,7 +72,9 @@ def main():
         directory = dest / window
         run(*WINDOWS[window], 100_000, directory, groups)
         for name in groups:
+            offset = len(output[0])
             summarize(directory / name, name, 100_000, *output)
+            record_scenario(ROOT/"data/validation", name, window, groups[name], output[0][offset:])
         write_results(dest, output)
 
 

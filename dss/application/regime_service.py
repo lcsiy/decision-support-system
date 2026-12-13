@@ -189,6 +189,11 @@ def policy_for_metadata(
 def strategy_decisions(registry, state):
     """日常与历史快照共用相同的策略环境规则。"""
     from types import SimpleNamespace
+
+    class CompatibilitySnapshot(SimpleNamespace):
+        def input_hash_payload(self):
+            return dict(vars(self), source="legacy")
+
     from dss.domain.regime import (
         MediumTermRegimePolicy, MomentumRegimePolicy, OversoldRegimePolicy,
         ReversalRegimePolicy, RotationRegimePolicy, UptrendMomentumPolicy,
@@ -197,7 +202,7 @@ def strategy_decisions(registry, state):
         MediumTermRegimePolicy, MomentumRegimePolicy, OversoldRegimePolicy,
         ReversalRegimePolicy, RotationRegimePolicy, UptrendMomentumPolicy,
     )}
-    snap = state.get("snapshot") or SimpleNamespace(
+    snap = state.get("snapshot") or CompatibilitySnapshot(
         base_regime=state.get("regime", "crisis"),
         strategic_score=state.get("strategic_score", 0),
         data_complete=state.get("data_complete", False),

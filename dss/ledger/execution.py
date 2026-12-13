@@ -160,6 +160,7 @@ def open_position(
     strategy_id: str = "swing-legacy",
     sleeve_id: str = "swing-legacy",
     rule_version: str = "",
+    strategy_version: Optional[str] = None,
 ) -> str:
     if entry_price <= 0 or qty <= 0:
         raise ValueError("entry_price/qty 必须>0")
@@ -171,13 +172,13 @@ def open_position(
             position_id, ts_code, strategy_id, sleeve_id, status,
             entry_date, entry_price, quantity,
             stop_price, target_price, highest_price, hold_days_trading,
-            rule_version, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            strategy_version, rule_version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
         """,
         (
             pid, ts_code, strategy_id, sleeve_id,
             normalize_date(entry_date), float(entry_price), int(qty),
-            stop_price, target_price, float(entry_price), rule_version, now, now,
+            stop_price, target_price, float(entry_price), strategy_version, rule_version, now, now,
         ),
     )
     if commit:

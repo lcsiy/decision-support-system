@@ -156,6 +156,7 @@ def test_as_of_format_contract_across_regime_features_and_eligibility(tmp_path, 
 def test_platform_market_data_default_clock_intraday_contract(tmp_path):
     """契约：PlatformMarketDataAdapter.snapshot(today) 不传 as_of 时使用真实系统 ISO 时钟，
     盘中合成路径不得误报 future rows，且当日 breadth 不得被重复追加到 EMA。"""
+    from datetime import datetime
     clock = SystemClock()
     today = clock.today()
     hist_dates = [
@@ -192,10 +193,10 @@ def test_platform_market_data_default_clock_intraday_contract(tmp_path):
         class _Batch:
             def realtime_quotes(self, codes):
                 if codes == ["sh000001"]:
-                    return {"sh000001": {"price": 3360.0, "pre_close": 3340.0, "open": 3345.0, "high": 3370.0, "low": 3335.0}}
+                    return {"sh000001": {"date": today, "time": datetime.now().strftime("%H:%M:%S"), "price": 3360.0, "pre_close": 3340.0, "open": 3345.0, "high": 3370.0, "low": 3335.0}}
                 return {
                     "000001.SZ": {
-                        "date": today, "name": "平安银行", "price": 12.0, "pre_close": 11.5,
+                        "date": today, "time": datetime.now().strftime("%H:%M:%S"), "name": "平安银行", "price": 12.0, "pre_close": 11.5,
                         "open": 11.6, "high": 12.1, "low": 11.5, "volume": 20000000, "amount": 2.4e8,
                     }
                 }

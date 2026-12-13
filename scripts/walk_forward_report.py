@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -13,7 +14,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from dss.backtest.gates import check_live_gate
+from dss.backtest.gates import check_live_gate, assess_evidence
 from dss.backtest.validation import (
     deflated_sharpe_ratio,
     probability_of_backtest_overfitting,
@@ -54,16 +55,38 @@ def monthly_returns(strategy: str, years):
     return frame.groupby("month")["pnl"].sum()
 
 
-def metrics_for(reports, years):
+def metrics_for(reports, years, trials):
     pnls = []
     for year in years:
         report = reports.get(year)
         if report:
             pnls.extend(float(x) for x in report.get("trade_pnls", []))
     metrics = compute_trade_metrics(pnls, weight=1 / 3)
+    if len(years) == 1 and years[0] in reports:
+        recorded = reports[years[0]].get("metrics", {})
+        for key in ("net_pnl", "days", "held_days", "longest_flat", "max_drawdown_pct", "market_complete",
+                    "avg_exposure_pct", "total_costs", "double_cost_net", "return_pct", "run_id"):
+            if key in recorded:
+                metrics[key] = recorded[key]
     stressed = compute_trade_metrics(two_x_cost_stress(pnls, 0.2), weight=1 / 3)
-    dsr = deflated_sharpe_ratio(sharpe_ratio(pnls), len(pnls), trials=1) if pnls else 0.0
+    dsr = deflated_sharpe_ratio(sharpe_ratio(pnls), len(pnls), trials=trials) if pnls else 0.0
     return metrics, stressed, dsr
+
+
+def forward_evidence(run_id, test_year):
+    """只认同版本、在年度复核之后开始的首段预登记观察，不能挑表现最好的区间。"""
+    if not re.fullmatch(r"[a-f0-9]{64}", run_id or ""):
+        return None
+    directory = _PROJECT_ROOT/"data/validation/forward"/run_id
+    for path in sorted(directory.glob("*.json")):
+        record = json.loads(path.read_text())
+        if record.get("start", "") <= f"{test_year}1231":
+            continue
+        if (record.get("run_id") != run_id or not record.get("registered_before_start")
+                or record.get("status") != "已收集" or record.get("mixed") or record.get("days") != 60):
+            return None
+        return record.get("out_of_sample_positive")
+    return None
 
 
 def main() -> int:
@@ -72,32 +95,34 @@ def main() -> int:
     parser.add_argument("--train-years", default="2022,2023,2024")
     parser.add_argument("--test-year", type=int, default=2025)
     parser.add_argument("--paper-weeks", type=int, default=0)
+    parser.add_argument("--family", nargs="+", help="参与本次选择的同族策略，含被淘汰方案")
     args = parser.parse_args()
 
     train_years = [int(x) for x in args.train_years.split(",") if x.strip()]
-    reports = load_reports(args.strategy, train_years + [args.test_year])
-    train_metrics, train_stressed, train_dsr = metrics_for(reports, train_years)
-    test_metrics, test_stressed, test_dsr = metrics_for(reports, [args.test_year])
-    cost_ok = test_metrics["avg_pnl_pct"] > 0 and test_stressed["avg_pnl_pct"] > 0
-    gate_ok, reasons = check_live_gate(
-        {**test_metrics, "dsr": test_dsr, "cost_stress_positive": cost_ok},
-        paper_weeks=args.paper_weeks,
-    )
+    if len(set(train_years)) != len(train_years) or max(train_years) >= args.test_year:
+        parser.error("训练年度必须唯一且全部早于测试年度")
+    years = train_years + [args.test_year]
+    family = sorted({args.strategy, *(args.family or [])})
+    records = {sid: load_reports(sid, years) for sid in family}
+    reports = records[args.strategy]
+    complete = all(y in data and "avg_pnl_pct" in data[y].get("metrics", {})
+                   for data in records.values() for y in years)
+    matrix = [[data[y]["metrics"]["avg_pnl_pct"] for y in years]
+              for data in records.values()] if complete else []
+    pbo = probability_of_backtest_overfitting(matrix, n_splits=2)
+    train_metrics, train_stressed, train_dsr = metrics_for(reports, train_years, len(family))
+    test_metrics, test_stressed, test_dsr = metrics_for(reports, [args.test_year], len(family))
+    cost_ok = reports.get(args.test_year, {}).get("cost_stress_positive") if "double_cost_net" in test_metrics else None
+    # 年度历史复核可以否决方案。正收益仍须有独立登记的样本外证据。
+    stable = complete and len(train_years) >= 3 and test_metrics.get("run_id") and all(
+        reports[y]["metrics"].get("run_id") == test_metrics["run_id"] for y in train_years)
+    evidence = {**test_metrics, "dsr": test_dsr if stable else None, "pbo": pbo if stable else None,
+                "cost_stress_positive": cost_ok}
+    if stable:
+        evidence["out_of_sample_positive"] = forward_evidence(test_metrics["run_id"], args.test_year)
+    gate_ok, reasons = check_live_gate(evidence, paper_weeks=args.paper_weeks)
 
     version = args.strategy.rsplit("-", 1)[-1]  # v1 / v2
-    strategies = [
-        f"momentum-daily-{version}",
-        f"trend-pullback-{version}",
-        f"oversold-reversal-{version}",
-    ]
-    matrix = []
-    for sid in strategies:
-        rows = []
-        for year in train_years + [args.test_year]:
-            rep = load_reports(sid, [year]).get(year)
-            rows.append(float(rep.get("metrics", {}).get("avg_pnl_pct", 0.0)) if rep else 0.0)
-        matrix.append(rows)
-    pbo = probability_of_backtest_overfitting(matrix, n_splits=2)
     correlation = None
     if args.strategy.startswith("oversold-reversal-"):
         import pandas as pd
@@ -122,9 +147,11 @@ def main() -> int:
             "cost_stress_metrics": test_stressed,
             "dsr": test_dsr,
         },
+        "trial_family": family,
         "pbo_strategy_selection": pbo,
         "momentum_correlation": correlation,
         "gate_ok": gate_ok,
+        "assessment": assess_evidence(evidence, paper_weeks=args.paper_weeks),
         "gate_reasons": list(reasons),
     }
     out_path = _PROJECT_ROOT / "data" / "reports" / f"walk_forward_{args.strategy}.json"

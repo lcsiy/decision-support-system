@@ -1,6 +1,8 @@
 """分时行情访问层，历史 CSV 只读兼容。"""
 from .minute_store import MinuteStore, quote_tuple
 import json
+import logging
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -40,21 +42,38 @@ class MinuteDataRepository:
         Returns:
             DataFrame 或 None（文件不存在或读取失败）
         """
+        # 仅供盘后研究。盘中严格查询必须经 MinuteStore 的 as_of 接口。
+        frame = None
+        degraded = None
         if self.store.path.exists():
-            frame = self.store.series(date_str, ts_code)
-            if not frame.empty:
-                return frame
+            try:
+                loaded = self.store.series(date_str, ts_code)
+                if not loaded.empty:
+                    frame = loaded
+            except (sqlite3.Error, pd.errors.DatabaseError, ValueError, OSError) as exc:
+                degraded = "sqlite_error"
+                logging.getLogger(__name__).warning("分钟库读取异常，尝试历史 CSV %s %s", ts_code, exc)
         file_path = self._resolve_path(date_str, ts_code)
-        if file_path is None:
-            return None
-
+        if file_path is None or (frame is not None and frame.source.eq("csv").any()):
+            return frame
         try:
             df = pd.read_csv(file_path)
-            if 'timestamp' in df.columns:
-                df['timestamp'] = pd.to_datetime(df['timestamp'])
-            return df
-        except Exception:
-            return None
+            if "timestamp" not in df and "time" in df:
+                df["timestamp"] = pd.to_datetime(date_str + " " + df["time"], format="%Y%m%d %H:%M:%S")
+            else:
+                df["timestamp"] = pd.to_datetime(df["timestamp"])
+            df["source"] = "csv"
+            if frame is None:
+                if degraded:
+                    df.attrs["degraded"] = degraded
+                return df
+            return (pd.concat([df, frame], ignore_index=True)
+                    .drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True))
+        except (ValueError, OSError, KeyError) as exc:
+            logging.getLogger(__name__).warning("旧分钟文件读取失败 %s %s", ts_code, exc)
+            if frame is not None:
+                frame.attrs["degraded"] = "csv_error"
+            return frame
 
     def read_recent_minutes(self, date_str: str, ts_code: str,
                             minutes: int = 30) -> Optional[pd.DataFrame]:

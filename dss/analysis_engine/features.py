@@ -61,10 +61,36 @@ def compute_feature_panel(
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce") * 1000.0
     g = df.groupby("ts_code", sort=False, group_keys=False)
 
-    df["prev_close"] = g["close"].shift(1)
+    prior = g["close"].shift(1)
+    df["prev_close"] = prior
+    invalid_reference = pd.Series(False, index=df.index)
     if "pre_close" in df:
         reference = pd.to_numeric(df["pre_close"], errors="coerce")
-        df["prev_close"] = reference.where(reference > 0, df["prev_close"])
+        valid = np.isfinite(reference) & (reference > 0)
+        invalid_reference = ~valid.fillna(False)
+        df["prev_close"] = reference.where(valid)
+    # 用当日可知的参考昨收衔接历史价格。滚动窗口只向后看，指标最后还原到当日交易尺度。
+    link = (prior / df["prev_close"]).where((prior > 0) & (df["prev_close"] > 0), 1.0)
+    changed = link.ne(1.0)
+    # 同一股票两次衔接之间共享不可变的历史事件序列。
+    links = [None] * len(df)
+    ends = df.groupby("ts_code", sort=False).size().cumsum().to_dict()
+    history = ()
+    previous = None
+    indices = df.index[changed]
+    for offset, i in enumerate(indices):
+        code = df.at[i, "ts_code"]
+        if code != previous:
+            previous, history = code, ()
+        history += ((df.at[i, "trade_date"], float(link.at[i])),)
+        end = min(ends[code], indices[offset+1] if offset+1 < len(indices) else len(df))
+        links[i:end] = [history] * (end - i)
+    df["price_links"] = links
+    scale = link.groupby(df["ts_code"]).cumprod()
+    price_cols = ["open", "high", "low", "close", "prev_close"]
+    raw = df[price_cols].copy()
+    df[price_cols] = raw.mul(scale, axis=0)
+    g = df.groupby("ts_code", sort=False, group_keys=False)
     df["pct_chg"] = (df["close"] / df["prev_close"] - 1) * 100
     for window in (5, 10, 20, 60):
         df[f"ma{window}"] = g["close"].transform(lambda s, w=window: s.rolling(w).mean())
@@ -95,10 +121,14 @@ def compute_feature_panel(
     df["ret_5d"] = g["close"].transform(lambda s: (s / s.shift(5) - 1) * 100)
     df["ret_20d"] = g["close"].transform(lambda s: (s / s.shift(20) - 1) * 100)
     df["vol_ratio"] = np.where(df["vol_ma20"] > 0, df["vol"] / df["vol_ma20"], None)
+    for column in ("ma5", "ma10", "ma20", "ma60", "std20", "_tr", "atr14",
+                   "high_20", "swing_low_10", "prev_high", "high_now", "boll_lower"):
+        df[column] = df[column] / scale
+    df[price_cols] = raw
     df["is_limit_up"] = (df["pct_chg"] >= 9.7) & (df["high"] == df["close"])
     df["is_one_word"] = df["is_limit_up"] & (df["high"] == df["low"])
-    df["stale"] = False
-    df["data_gap"] = ""
+    df["stale"] = invalid_reference
+    df["data_gap"] = np.where(invalid_reference, "invalid_pre_close", "")
 
     if daily_basic_df is not None and not daily_basic_df.empty:
         basic = daily_basic_df[["trade_date", "ts_code", "total_mv", "circ_mv"]].copy()
@@ -158,6 +188,7 @@ def row_to_features(row: pd.Series) -> Dict[str, Any]:
 
     return {
         "trade_date": str(row.get("trade_date", "")),
+        "price_links": row.get("price_links") or (),
         "stale": bool(row.get("stale", False)),
         "open": _num("open"), "high": _num("high"), "low": _num("low"),
         "close": _num("close"), "pct_chg": _num("pct_chg"),

@@ -91,11 +91,13 @@ def build_coverage(date_str: str, required: List[Dict[str, str]], minute_dir: Pa
 def required_for_day(db_path, day):
     symbols, _, _ = platform_symbols(db_path, day)
     required_by_code = {s["ts_code"]: s for s in symbols}
-    report = Path(Config.REPORT_DIR) / f"platform_daily_{day}.json"
-    if report.exists():
+    for prefix in ("platform_daily", "platform_latest"):
+        report = Path(Config.REPORT_DIR) / f"{prefix}_{day}.json"
+        if not report.exists():
+            continue
         payload = json.loads(report.read_text(encoding="utf-8"))
         if payload.get("persisted") and payload.get("trade_date") == day:
-            for key in ("open_positions", "signals", "buys", "sells"):
+            for key in ("open_positions", "signals", "buys", "sells", "daily_fills"):
                 for item in payload.get(key, []):
                     required_by_code.setdefault(item["ts_code"], item)
     return list(required_by_code.values())

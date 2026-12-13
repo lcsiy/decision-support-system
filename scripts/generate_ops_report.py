@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -18,8 +20,74 @@ from dss.config import Config
 from dss.data_layer.warehouse import Warehouse
 from dss.governance.monitoring import Alert, build_ops_report, check_alerts, write_alerts
 from dss.performance.metrics import PerformanceEngine
+from dss.performance.observations import read_observations
+from dss.performance.monitor import monitor, render
 from dss.adapters.platform_market_data import PlatformMarketDataAdapter
 from dss.data_layer.batch_client import TushareBatchClient
+
+
+def is_trading_day(day):
+    path = Config.DATA_DIR / "warehouse" / "market.db"
+    if path.exists():
+        wh = Warehouse.read_only(path)
+        try:
+            if wh.has("trade_cal", "cal_date", day):
+                return bool(int(wh.conn.execute("SELECT is_open FROM trade_cal WHERE cal_date=?", (day,)).fetchone()[0]))
+        finally:
+            wh.close()
+    return datetime.strptime(day, "%Y%m%d").weekday() < 5
+
+
+def holding_days(path, entry, day):
+    """交易日历按自然日逐行存储。日期缺口不能靠每日运行次数补齐。"""
+    if not path.is_file():
+        return None
+    warehouse = Warehouse.read_only(path)
+    try:
+        rows = dict(warehouse.conn.execute(
+            "SELECT cal_date,is_open FROM trade_cal WHERE cal_date>? AND cal_date<=?", (entry, day)))
+        length = (datetime.strptime(day, "%Y%m%d") - datetime.strptime(entry, "%Y%m%d")).days
+        if len(rows) != length or any(str(v) not in {"0", "1"} for v in rows.values()):
+            return None
+        return sum(int(v) for v in rows.values())
+    except (ValueError, sqlite3.Error):
+        return None
+    finally:
+        warehouse.close()
+
+
+def _publish(path, content):
+    temp = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        temp.write_text(content, encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def performance_report(points, day, report_dir, validation_dir):
+    ref = None
+    if points:
+        path = validation_dir / "references" / (points[-1]["run_id"] + ".json")
+        if path.is_file():
+            ref = json.loads(path.read_text(encoding="utf-8"))
+    summary = monitor(points, day, ref)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    _publish(report_dir / f"performance_{day}.json",
+             json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
+    if summary["forward"]:
+        forward = summary["forward"]
+        record = validation_dir/"forward"/summary["run_id"]/(forward["start"]+".json")
+        record.parent.mkdir(parents=True, exist_ok=True)
+        if not record.exists() or json.loads(record.read_text())["end"] <= forward["end"]:
+            _publish(record, json.dumps(dict(forward, run_id=summary["run_id"], reference=summary["reference"]),
+                                       ensure_ascii=False, allow_nan=False, indent=2)+"\n")
+    year, week, _ = datetime.strptime(day, "%Y%m%d").isocalendar()
+    weekly = report_dir / f"performance_weekly_{year}-W{week:02}.md"
+    # 补出旧日报不能回退同一周已生成的新报告。
+    if not weekly.exists() or weekly.read_text(encoding="utf-8").splitlines()[0][-8:] <= day:
+        _publish(weekly, render(summary, detailed=True))
+    return summary
 
 
 def main() -> int:
@@ -27,23 +95,29 @@ def main() -> int:
     parser.add_argument("--date", default=datetime.now().strftime("%Y%m%d"))
     parser.add_argument("--sync-close", action="store_true", help="盘后增量补齐行情并报告缺口")
     args = parser.parse_args()
+    datetime.strptime(args.date, "%Y%m%d")
 
     report = PerformanceEngine().from_trades([])
-    path = Config.REPORT_DIR / f"platform_daily_{args.date}.json"
+    path = Config.REPORT_DIR / f"platform_latest_{args.date}.json"
+    if not path.exists():
+        path = Config.REPORT_DIR / f"platform_daily_{args.date}.json"
     latest = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    expected = Config.TRADING_MODE == "paper"
+    expected = Config.TRADING_MODE == "paper" and is_trading_day(args.date)
     risk_triggers = [latest["risk_pause"]] if latest.get("risk_pause") else []
     failed = [f for f in latest.get("failures", []) if f.get("stage") != "allocation"]
     confirmed = False
     strategy_metrics = {}
     positions = {}
+    points = []
     db_path = Path(Config.DB_PATH)
     if db_path.exists():
-        from dss.ledger.db import init_db
-
-        conn = init_db(db_path)
+        conn = sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
         try:
-            perf = PerformanceEngine().from_ledger_by_strategy(conn, initial_equity=Config.ACCOUNT_EQUITY)
+            conn.execute("BEGIN")
+            perf = PerformanceEngine().from_ledger_by_strategy(
+                conn, initial_equity=Config.ACCOUNT_EQUITY, as_of=args.date)
+            points = read_observations(conn, args.date)
             strategy_metrics = {
                 sid: rep.metrics for sid, rep in perf.by_strategy.items()
             }
@@ -53,18 +127,20 @@ def main() -> int:
             ).fetchone())
             open_rows = conn.execute(
                 """
-                SELECT ts_code, strategy_id, sleeve_id, entry_price, quantity, hold_days_trading
-                  FROM positions
-                 WHERE status = 'open' AND legacy=0 AND strategy_id!='swing-legacy'
+                SELECT ts_code, strategy_id, sleeve_id, entry_price, quantity, entry_date
+                  FROM positions p
+                 WHERE entry_date<=? AND (exit_date IS NULL OR exit_date>?)
+                   AND status!='cancelled' AND legacy=0 AND strategy_id!='swing-legacy'
                  ORDER BY entry_date, position_id
-                """
+                """, (args.date, args.date)
             ).fetchall()
             for row in open_rows:
                 key = f"{row['ts_code']} ({row['strategy_id']})"
+                held = holding_days(Config.DATA_DIR/"warehouse/market.db", row["entry_date"], args.date)
                 positions[key] = {
                     "buy_price": row["entry_price"],
                     "qty": row["quantity"],
-                    "hold_days": row["hold_days_trading"],
+                    "hold_days": held if held is not None else "交易日历不完整",
                 }
         finally:
             conn.close()
@@ -106,6 +182,8 @@ def main() -> int:
         alerts.append(Alert("critical", "MISSING_RUN", f"{args.date} 未找到当天模拟决策与净值，请检查调度"))
     if latest.get("blocked_by_data"):
         alerts.append(Alert("critical", "DATA_BLOCKED", latest.get("data_error", "行情缺失")))
+    if latest.get("performance_error"):
+        alerts.append(Alert("warning", "PERFORMANCE_UNAVAILABLE", latest["performance_error"]))
     if sync_error:
         alerts.append(Alert("warning", "CLOSE_SYNC", sync_error))
     if Config.TRADING_MODE == "off":
@@ -131,12 +209,24 @@ def main() -> int:
                 alerts.append(Alert("warning", "MINUTE_GAP", "14:30 缺少报价 " + "、".join(missing)))
         except Exception as exc:
             alerts.append(Alert("warning", "MINUTE_CHECK", f"分钟覆盖检查失败 {exc}"))
+    performance_text = ""
+    if expected or (points and points[-1]["date"] == args.date):
+        try:
+            summary = performance_report(points, args.date, Config.REPORT_DIR, Config.DATA_DIR/"validation")
+            performance_text = render(summary)
+            for message in summary["warnings"]:
+                code = "PERFORMANCE_DEVIATION" if "偏差" in message else "PERFORMANCE_NOTE"
+                alerts.append(Alert("warning", code, message, {"trade_date": args.date}))
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            alerts.append(Alert("warning", "PERFORMANCE_UNAVAILABLE", f"绩效验证未完成 {exc}"))
     alert_path = Config.AUDIT_DIR / "alerts.jsonl"
     write_alerts(alerts, alert_path)
 
     content = build_ops_report(
         args.date, alerts, report.metrics, positions, data_audit, strategy_metrics,
     )
+    if performance_text:
+        content += "\n\n" + performance_text
     if minute_summary:
         content += f"\n\n{minute_summary}\n"
     report_dir = Config.REPORT_DIR
