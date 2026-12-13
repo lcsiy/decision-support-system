@@ -16,7 +16,8 @@ from dss.application.use_cases import AllocateCapital, RunDailyCycle
 from dss.config import Config
 from dss.data_layer.batch_client import TushareBatchClient
 from dss.data_layer.warehouse import Warehouse
-from dss.domain.risk import RiskManager
+from dss.domain.risk import RiskLimits, RiskManager
+from dss.kernel.strategy_config import allocation_profile
 from dss.kernel.events import EventBus
 from dss.kernel.kernel import TradingKernel
 from dss.kernel.registry import StrategyRegistry
@@ -79,8 +80,14 @@ def build_platform(
         broker = SimBroker()
 
     order_service = OrderService(broker, ledger) if mode in ("backtest", "paper") else None
-    allocator = AllocateCapital(registry)
-    risk = RiskManager()
+    profile = allocation_profile(registry)
+    allocator = AllocateCapital(registry, cash_buffer_pct=profile.cash_buffer,
+                                max_portfolio_heat_pct=profile.heat)
+    allocator.max_gross_exposure = profile.gross
+    allocator.max_positions_per_strategy = max(
+        (s.metadata.risk_profile.get("max_positions", 3) for s in registry.enabled()), default=3)
+    risk = RiskManager(RiskLimits(max_gross_exposure=profile.gross,
+                                  min_cash_buffer_pct=profile.cash_buffer))
     kernel = TradingKernel(
         market_data=market_data,
         broker=broker,

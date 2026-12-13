@@ -62,6 +62,9 @@ def compute_feature_panel(
     g = df.groupby("ts_code", sort=False, group_keys=False)
 
     df["prev_close"] = g["close"].shift(1)
+    if "pre_close" in df:
+        reference = pd.to_numeric(df["pre_close"], errors="coerce")
+        df["prev_close"] = reference.where(reference > 0, df["prev_close"])
     df["pct_chg"] = (df["close"] / df["prev_close"] - 1) * 100
     for window in (5, 10, 20, 60):
         df[f"ma{window}"] = g["close"].transform(lambda s, w=window: s.rolling(w).mean())
@@ -106,7 +109,10 @@ def compute_feature_panel(
         df["circ_mv"] = 0.0
 
     if stock_basic_df is not None and not stock_basic_df.empty:
-        names = stock_basic_df[["ts_code", "name", "list_date"]].drop_duplicates("ts_code")
+        columns = ["ts_code", "name", "list_date"]
+        if "industry" in stock_basic_df:
+            columns.append("industry")
+        names = stock_basic_df[columns].drop_duplicates("ts_code")
         df = df.merge(names, on="ts_code", how="left")
     else:
         df["name"] = df["ts_code"]

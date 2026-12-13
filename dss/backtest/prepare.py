@@ -90,6 +90,8 @@ def build_regime_states(
         raise DataUnavailable("breadth", "warehouse breadth empty")
     breadth = breadth.sort_values("trade_date")
     limits = _read_optional(warehouse, "limit_list")
+    benchmark = _read_optional(warehouse, "index_daily", "ts_code = ?", ("000300.SH",))
+    benchmark = dict(zip(benchmark.trade_date, benchmark.close)) if benchmark is not None else {}
 
     states: Dict[str, Dict[str, Any]] = {}
     for date in sorted(panel["trade_date"].astype(str).unique()):
@@ -122,6 +124,7 @@ def build_regime_states(
                 "data_complete": snap.data_complete,
                 "index_ret_20d": index_ret_20d,
                 "snapshot": snap,
+                "benchmark_close": benchmark.get(date),
             }
         except DataUnavailable as exc:
             states[date] = {

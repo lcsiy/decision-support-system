@@ -114,7 +114,7 @@ def build_ops_report(
         lines.append(
             f"- 笔数 {metrics.get('count', 0)} | 胜率 {metrics.get('win_rate', 0)}% | "
             f"单笔期望 {metrics.get('avg_pnl_pct', 0):+.2f}% | "
-            f"1/3 账户 {metrics.get('equal_weight_simple_pct', 0):+.2f}% | "
+            f"账户收益 {metrics.get('return_pct', 0):+.2f}% | 净盈亏 {metrics.get('net_pnl', 0):+,.2f} 元 | "
             f"最大回撤 {metrics.get('max_drawdown_pct', 0):.2f}%"
         )
     else:
@@ -124,7 +124,7 @@ def build_ops_report(
         lines.append("## 分策略")
         for sid, metrics in strategy_metrics.items():
             lines.append(
-                f"- {sid}: 笔数 {metrics.get('count', 0)} | 胜率 {metrics.get('win_rate', 0)}% | "
+                f"- {sid}: 净盈亏 {metrics.get('net_pnl', 0):+,.2f} 元 | 笔数 {metrics.get('count', 0)} | 胜率 {metrics.get('win_rate', 0)}% | "
                 f"单笔期望 {metrics.get('avg_pnl_pct', 0):+.2f}% | "
                 f"最大回撤 {metrics.get('max_drawdown_pct', 0):.2f}%"
             )

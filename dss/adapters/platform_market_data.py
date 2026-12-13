@@ -39,6 +39,15 @@ def _latest_table_date(warehouse: Warehouse, table: str, col: str = "trade_date"
         return None
 
 
+def trailing_correlations(rows, codes):
+    if rows.empty or "pct_chg" not in rows:
+        return {}
+    returns = rows.pivot_table(index="trade_date", columns="ts_code", values="pct_chg")
+    corr = returns.tail(60).corr(min_periods=20)
+    return {f"{a}|{b}": float(corr.at[a, b]) for i, a in enumerate(codes)
+            for b in codes[i+1:] if a in corr and b in corr and pd.notna(corr.at[a, b])}
+
+
 class PlatformMarketDataAdapter:
     """为多策略平台生成带全量 features 与 index_state 的 MarketSnapshot。"""
 
@@ -84,23 +93,64 @@ class PlatformMarketDataAdapter:
         if self.batch_client is None:
             return {"skipped": True, "reason": "no_batch_client"}
         target = normalize_date(trade_date)
-        latest = _latest_table_date(self.warehouse, "breadth", "trade_date")
-        if latest and latest >= target:
-            return {"skipped": True, "latest": latest}
-        if latest:
-            sync_start = (datetime.strptime(latest, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
-        else:
-            sync_start = (datetime.strptime(target, "%Y%m%d") - timedelta(days=30)).strftime("%Y%m%d")
-        if sync_start > target:
-            sync_start = target
-
+        # 每次对照交易日历查缺，不能仅从最近一个成功日期往后追。
+        sync_start = (datetime.strptime(target, "%Y%m%d") - timedelta(days=120)).strftime("%Y%m%d")
         ensure_reference_data(
             self.warehouse,
             self.batch_client,
             start_date=(datetime.strptime(target, "%Y%m%d") - timedelta(days=400)).strftime("%Y%m%d"),
             end_date=target,
         )
-        return self.batch_client.precompute_breadth(sync_start, target)
+        result = self.batch_client.precompute_breadth(sync_start, target)
+        # 盘中曾缓存的指数区间可能非空，但缺最后一个收盘日。
+        completed = set(self.sessions(target)[-60:])
+        for code in ("000001.SH", "000300.SH"):
+            have = {r[0] for r in self.warehouse.conn.execute(
+                "SELECT trade_date FROM index_daily WHERE ts_code=? AND trade_date<=?", (code, target))}
+            missing = completed - have
+            if missing:
+                fresh = self.batch_client.index_daily(code, min(missing), target, force=True)
+                if fresh is not None and not fresh.empty:
+                    self.warehouse.upsert_df("index_daily", fresh, ("trade_date", "ts_code"))
+        return result
+
+    def sessions(self, date):
+        days = set()
+        for table, column, where in (("trade_cal", "cal_date", "is_open=1"),
+                                     ("index_daily", "trade_date", "ts_code='000001.SH'")):
+            if self.warehouse.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                days.update(r[0] for r in self.warehouse.conn.execute(
+                    f"SELECT {column} FROM {table} WHERE {where} AND {column}<=?", (date,)))
+        return sorted(days)
+
+    def correlations(self, date, codes):
+        if len(codes) < 2:
+            return {}
+        dates = [d for d in self.sessions(date) if d < date][-60:]
+        if not dates:
+            return {}
+        rows = self.warehouse.read_daily(codes=codes, start_date=dates[0], end_date=dates[-1])
+        return trailing_correlations(rows, codes)
+
+    def check_history(self, date):
+        days = [d for d in self.sessions(date) if d < date][-60:]
+        if len(days) < 60:
+            raise DataUnavailable("history", "不足 60 个历史交易日")
+        for table in ("daily", "breadth", "daily_basic", "index_daily"):
+            if table == "daily_basic" and not self.warehouse.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='daily_basic'").fetchone():
+                continue
+            filt = " AND ts_code='000001.SH'" if table == "index_daily" else ""
+            if not self.warehouse.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                raise DataUnavailable(table, "历史表缺失")
+            rows = self.warehouse.conn.execute(
+                f"SELECT DISTINCT trade_date FROM {table} WHERE trade_date>=? AND trade_date<?" + filt,
+                (days[0], date))
+            missing = sorted(set(days) - {r[0] for r in rows})
+            if missing:
+                raise DataUnavailable(table, "历史交易日缺失 " + ",".join(missing))
 
     def _snapshot_from_warehouse(
         self,
@@ -158,7 +208,12 @@ class PlatformMarketDataAdapter:
         if stock_basic is None or stock_basic.empty:
             raise DataUnavailable("stock_basic", "stock_basic unavailable for intraday snapshot")
 
-        all_codes = [str(c) for c in stock_basic["ts_code"].tolist() if is_main_board(str(c))]
+        # 历史证券表含退市股，覆盖率分母只计当日仍上市的主板股票。
+        for column, is_listing in (("list_date", True), ("delist_date", False)):
+            if column in stock_basic:
+                dates = stock_basic[column].fillna("").astype(str)
+                stock_basic = stock_basic[(dates == "") | ((dates <= trade_date) if is_listing else (dates > trade_date))]
+        all_codes = [str(c) for c in stock_basic["ts_code"].unique() if is_main_board(str(c))]
         if codes:
             code_set = set(codes)
             target_codes = [c for c in all_codes if c in code_set]
@@ -169,23 +224,20 @@ class PlatformMarketDataAdapter:
 
         quotes = self.batch_client.realtime_quotes(target_codes)
         # 校验实时行情日期新鲜度：非交易日/开盘前可能返回前一交易日快照，必须 fail-closed
-        dated_values: List[str] = []
-        for q in quotes.values():
-            raw_d = str(q.get("date") or "").strip()
-            if raw_d:
-                try:
-                    dated_values.append(normalize_date(raw_d))
-                except Exception:  # noqa: BLE001
-                    pass
-        if dated_values:
-            matching = sum(1 for d in dated_values if d == trade_date)
-            if matching < max(1, len(dated_values) // 2):
-                sample_date = max(set(dated_values), key=dated_values.count)
-                raise DataUnavailable(
-                    "realtime_price",
-                    f"realtime quote date {sample_date} != {trade_date} (非交易日或未开盘)",
-                )
-
+        valid = {}
+        requested = set(target_codes)
+        for code, q in quotes.items():
+            if code not in requested:
+                continue
+            try:
+                if (normalize_date(q.get("date")) == trade_date and float(q.get("price") or 0) > 0
+                        and float(q.get("pre_close") or 0) > 0):
+                    valid[code] = q
+            except (TypeError, ValueError):
+                continue
+        if not valid or len(valid) < len(requested) * 0.95:
+            raise DataUnavailable("realtime_price", f"当日报价覆盖不足 {len(valid)}/{len(requested)}")
+        quotes = valid
         ratio = breadth_from_quotes(quotes, min_coverage=min(1000, max(1, len(target_codes) // 2)))
         if ratio is None:
             raise DataUnavailable("realtime_breadth", f"insufficient intraday breadth coverage ({len(quotes)})")
@@ -195,6 +247,9 @@ class PlatformMarketDataAdapter:
         sh_q = idx_quotes.get("sh000001") or idx_quotes.get("000001.SH") or next(iter(idx_quotes.values()), None)
         if not sh_q or float(sh_q.get("price", 0) or 0) <= 500.0:
             raise DataUnavailable("realtime_index", "sh000001 realtime quote unavailable or invalid")
+
+        if sh_q.get("date") and normalize_date(sh_q["date"]) != trade_date:
+            raise DataUnavailable("realtime_index", "指数报价日期不一致")
 
         # 组装当日合成日线（仅在内存，不污染历史 daily 表）
         synth_rows: List[Dict[str, Any]] = []
@@ -328,7 +383,17 @@ class PlatformMarketDataAdapter:
             "index_ret_20d": index_ret_20d,
             "snapshot": snap,
         }
+        try:
+            bench = self.batch_client.realtime_quotes(["sh000300"])
+            quote = bench.get("sh000300") or bench.get("000300.SH") or next(iter(bench.values()), {})
+            if quote.get("date") and normalize_date(quote["date"]) == trade_date:
+                state["benchmark_close"] = float(quote["price"])
+        except (DataUnavailable, KeyError, ValueError, TypeError):
+            state["benchmark_close"] = None
         features = {str(r["ts_code"]): row_to_features(r) for _, r in today_panel.iterrows()}
+        # 保留个股原始报价时间，复盘时不能用指数时间或报告生成时间替代。
+        for code, feature in features.items():
+            feature["quote_time"] = str(quotes[code].get("time") or "")
         bars = self._bars_from_panel(today_panel, as_of=as_of, source="realtime", is_synthetic=True)
         return MarketSnapshot(
             as_of=as_of,
@@ -338,7 +403,9 @@ class PlatformMarketDataAdapter:
             is_intraday=True,
             bars=bars,
             index_state=state,
-            breadth={"up_ratio": ratio, "source": "realtime", "coverage": len(quotes), "as_of": as_of},
+            breadth={"up_ratio": ratio, "source": "realtime", "coverage": len(quotes),
+                     "requested": len(requested), "coverage_pct": round(100 * len(quotes) / len(requested), 2),
+                     "quote_time": sh_q.get("time"), "as_of": as_of},
             features=features,
         )
 
@@ -351,10 +418,18 @@ class PlatformMarketDataAdapter:
         target = normalize_date(trade_date)
         as_of = as_of or datetime.now().isoformat(timespec="seconds")
 
-        if self.sync_missing and self.batch_client is not None and not self.warehouse.has("breadth", "trade_date", target):
-            self.sync_up_to(target)
+        if self.sync_missing and self.batch_client is not None:
+            intraday = target == normalize_date(as_of) and "T" in as_of and as_of.split("T")[1][:5] < "16:00"
+            completed = (pd.Timestamp(target) - pd.Timedelta(days=1)).strftime("%Y%m%d") if intraday else target
+            self.sync_up_to(completed)
+        self.check_history(target)
 
         if self.warehouse.has("daily", "trade_date", target):
+            if not self.warehouse.conn.execute(
+                    "SELECT 1 FROM index_daily WHERE ts_code='000001.SH' AND trade_date=?", (target,)).fetchone():
+                raise DataUnavailable("index_daily", "当日指数缺失")
+            if not self.warehouse.has("breadth", "trade_date", target):
+                raise DataUnavailable("breadth", "当日宽度缺失")
             return self._snapshot_from_warehouse(target, as_of=as_of, codes=codes)
 
         return self._snapshot_intraday(target, as_of=as_of, codes=codes)

@@ -36,6 +36,14 @@ class Warehouse:
             self.conn.execute("PRAGMA journal_mode = DELETE")
         self.conn.execute("PRAGMA synchronous = NORMAL")
 
+    @classmethod
+    def read_only(cls, path):
+        warehouse = cls.__new__(cls)
+        warehouse.path = Path(path)
+        warehouse.conn = sqlite3.connect(warehouse.path.resolve().as_uri() + "?mode=ro", uri=True)
+        warehouse.conn.row_factory = sqlite3.Row
+        return warehouse
+
     def close(self) -> None:
         self.conn.close()
 

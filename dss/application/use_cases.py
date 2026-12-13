@@ -119,13 +119,14 @@ class ReviewPositions:
 
     def run(self, positions: Iterable[Position], snapshot: MarketSnapshot) -> List[StrategyReview]:
         reviews: List[StrategyReview] = []
+        self.failures = []
         for position in positions:
             try:
                 strategy = self.registry.get(position.strategy_id)
                 reviews.append(strategy.review_position(position, snapshot))
-            except Exception:  # noqa: BLE001
-                # 单仓位复核失败不阻断其他仓位；执行层仍有硬止损兜底
-                continue
+            except Exception as exc:
+                self.failures.append({"stage": "review", "strategy_id": position.strategy_id,
+                                      "ts_code": position.ts_code, "error": str(exc)})
         return reviews
 
 
@@ -157,6 +158,8 @@ class AllocateCapital:
         self.correlation_threshold = float(correlation_threshold)
         self.max_portfolio_heat_pct = float(max_portfolio_heat_pct)
         self.sleeves = dict(sleeves or {})
+        self.max_positions = 6
+        self.max_gross_exposure = 0.80
 
     def _lot(self, qty: int) -> int:
         return (int(qty) // self.lot_size) * self.lot_size
@@ -188,19 +191,24 @@ class AllocateCapital:
         counts: Dict[str, int] = {}
         held_codes = set()
         gross = 0.0
+        sleeve_used = {}
+        regime_by_strategy = portfolio.get("strategy_decisions", {})
+        cost = portfolio.get("buy_cost", lambda px, qty: 0.0)
         sector_exposure: Dict[str, float] = {}
         sector_counts: Dict[str, int] = {}
         heat = 0.0
         for position in positions:
             held_codes.add(position.ts_code)
             counts[position.strategy_id] = counts.get(position.strategy_id, 0) + 1
-            notional = float(position.qty) * float(position.entry_price)
+            mark = prices.get(position.ts_code) or position.entry_price
+            notional = float(position.qty) * float(mark)
+            sleeve_used[position.sleeve_id] = sleeve_used.get(position.sleeve_id, 0) + notional
             gross += notional
             sector = sectors.get(position.ts_code, "unknown")
             sector_exposure[sector] = sector_exposure.get(sector, 0.0) + notional
             sector_counts[sector] = sector_counts.get(sector, 0) + 1
             stop = float(position.stop_price or position.entry_price * 0.95)
-            heat += max(0.0, float(position.entry_price) - stop) * float(position.qty)
+            heat += max(0.0, float(mark) - stop) * float(position.qty)
 
         sleeve_cash: Dict[str, float] = {
             sid: float(s.cash) for sid, s in self.sleeves.items()
@@ -221,11 +229,23 @@ class AllocateCapital:
             except KeyError:
                 rejections.append(Rejection(signal, "strategy_not_registered"))
                 continue
+            policy = regime_by_strategy.get(signal.strategy_id)
+            if policy and not policy.allow_new:
+                rejections.append(Rejection(signal, "blocked_by_regime:" + policy.label))
+                continue
+            if len(held_codes) >= self.max_positions:
+                rejections.append(Rejection(signal, "max_positions"))
+                continue
             if counts.get(signal.strategy_id, 0) >= self.max_positions_per_strategy:
                 rejections.append(Rejection(signal, "strategy_position_limit"))
                 continue
 
-            entry = signal.entry_price if signal.entry_price is not None else prices.get(signal.ts_code)
+            quote = (batch.snapshot.features or {}).get(signal.ts_code, {})
+            if (quote.get("suspended") or quote.get("is_limit_up") or quote.get("is_one_word")
+                    or quote.get("stale") or quote.get("vol") == 0):
+                rejections.append(Rejection(signal, "not_tradable"))
+                continue
+            entry = quote.get("close") or signal.entry_price or prices.get(signal.ts_code)
             if entry is None or float(entry) <= 0:
                 rejections.append(Rejection(signal, "missing_entry_price"))
                 continue
@@ -235,9 +255,25 @@ class AllocateCapital:
 
             sleeve_id = signal.sleeve_id or signal.strategy_id
             sleeve = self.sleeves.get(sleeve_id)
-            sizing_equity = float(sleeve.nav) if sleeve is not None else equity
+            if sleeve is None and signal.strategy_id in self.sleeves:
+                # 独立研究按策略 ID 寻址，成交仍保留原始 sleeve_id。
+                sleeve = self.sleeves[signal.strategy_id]
+                sleeve_cash.setdefault(sleeve_id, sleeve.cash)
+            if self.sleeves and (not sleeve or sleeve.strategy_id != signal.strategy_id):
+                rejections.append(Rejection(signal, "invalid_sleeve"))
+                continue
+            if sleeve and counts.get(signal.strategy_id, 0) >= sleeve.max_positions:
+                rejections.append(Rejection(signal, "strategy_position_limit"))
+                continue
+            # 账户承担单笔风险，策略预算只约束累计市值。旧策略可按原口径复现。
+            account_sizing = metadata.risk_profile.get("account_sizing", False)
+            sleeve_nav = float(sleeve.nav) if sleeve else equity
+            sizing_equity = equity if account_sizing else sleeve_nav
             sizing_cash = sleeve_cash.get(sleeve_id, cash) if sleeve is not None else cash
-            sizing_floor = sizing_equity * self.cash_buffer_pct
+            sizing_floor = 0 if account_sizing else sizing_equity * self.cash_buffer_pct
+            cap = min(self.max_gross_exposure, exposure_cap if exposure_cap is not None else 1.0)
+            sleeve_cap = policy.exposure_cap if policy else 1.0
+            multiplier = size_multiplier * (policy.size_multiplier if policy else 1.0)
             risk_pct = (
                 float(sleeve.risk_budget_pct) if sleeve is not None
                 else float(metadata.risk_profile.get("risk_per_trade_pct", 0.005))
@@ -247,8 +283,8 @@ class AllocateCapital:
                 rejections.append(Rejection(signal, "max_sector_positions"))
                 continue
             correlated = sum(
-                1 for p in positions
-                if pair_corr(signal.ts_code, p.ts_code) >= self.correlation_threshold
+                1 for code in held_codes
+                if pair_corr(signal.ts_code, code) >= self.correlation_threshold
             )
             if correlated >= self.max_correlated_positions:
                 rejections.append(Rejection(signal, "max_correlated_positions"))
@@ -258,23 +294,45 @@ class AllocateCapital:
                     equity=sizing_equity,
                     entry_price=float(entry),
                     stop_price=float(signal.stop_price),
-                    sector_exposure=sector_exposure.get(sector, 0.0),
-                    total_exposure=gross,
+                    sector_exposure=sector_exposure.get(sector, 0.0) if not sleeve else 0.0,
+                    total_exposure=gross if not sleeve else 0.0,
                 ),
                 SizingConfig(
                     risk_per_trade_pct=risk_pct,
                     max_position_pct=float(metadata.risk_profile.get("max_position_pct", 0.20)),
-                    max_gross_exposure=float(exposure_cap) if exposure_cap is not None else 0.80,
+                    max_gross_exposure=1.0 if sleeve else cap,
                 ),
             )
             gap_risk_pct = float(signal.evidence.get("overnight_gap_risk_pct", 0) or 0)
             gap_factor = 1.0 / (1.0 + max(0.0, gap_risk_pct) / 100.0)
-            qty = self._lot(result.shares * float(size_multiplier) * gap_factor)
+            qty = self._lot(result.shares * float(multiplier) * gap_factor)
+            if sleeve:
+                remaining = min(equity * cap - gross,
+                                equity * 0.30 - sector_exposure.get(sector, 0.0),
+                                sleeve_nav * sleeve_cap - sleeve_used.get(sleeve_id, 0))
+                qty = min(qty, self._lot(max(0, remaining) / entry))
+            if account_sizing:
+                # 整手向下取整，买入成本也必须在剩余预算内。
+                available = min(sizing_cash, cash - equity * self.cash_buffer_pct)
+                qty = min(qty, self._lot(max(0, available) / entry))
+                if qty and qty * entry + cost(entry, qty) > available:
+                    qty -= self.lot_size
             if not result.approved or qty <= 0:
                 rejections.append(Rejection(signal, "; ".join(result.reasons) if result.reasons else f"size_binding={result.binding}"))
                 continue
+            ceiling = metadata.risk_profile.get("max_round_trip_pct")
+            if ceiling is not None:
+                quote_cost = portfolio.get("round_trip_pct")
+                if quote_cost is None:
+                    rejections.append(Rejection(signal, "missing_fee_model"))
+                    continue
+                rate = quote_cost(entry, qty)
+                if not 0 <= rate <= ceiling:
+                    rejections.append(Rejection(signal, f"round_trip_cost:{rate:.4f}%>{ceiling:.4f}%"))
+                    continue
             notional = qty * float(entry)
-            if sizing_cash - notional < sizing_floor:
+            debit = notional + cost(entry, qty)
+            if sizing_cash - debit < sizing_floor or cash - debit < equity * self.cash_buffer_pct:
                 rejections.append(Rejection(signal, "cash_exhausted"))
                 continue
             new_heat = heat + max(0.0, float(entry) - float(signal.stop_price)) * qty
@@ -297,8 +355,9 @@ class AllocateCapital:
             intents.append(intent)
             held_codes.add(signal.ts_code)
             counts[signal.strategy_id] = counts.get(signal.strategy_id, 0) + 1
-            cash -= notional
-            sleeve_cash[sleeve_id] = sizing_cash - notional
+            cash -= debit
+            sleeve_cash[sleeve_id] = sizing_cash - debit
+            sleeve_used[sleeve_id] = sleeve_used.get(sleeve_id, 0) + notional
             gross += notional
             heat = new_heat
             sector_exposure[sector] = sector_exposure.get(sector, 0.0) + notional

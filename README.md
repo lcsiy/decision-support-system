@@ -33,10 +33,8 @@ flowchart TB
     end
 
     subgraph Strategies["Pluggable Strategies · 可插拔策略层"]
-        S1["reversal-lowliq-v1"]
-        S2["trend-pullback-v2"]
-        S3["momentum-daily-v2"]
-        S4["oversold-reversal-v2"]
+        S1["size-switch-v1 · 小市值"]
+        S2["size-switch-v1 · 大盘低波"]
     end
 
     subgraph Core["Core Domain & Ports · 领域核心与端口"]
@@ -96,7 +94,7 @@ flowchart TB
 |---|---|---|
 | **Market Data & Quality** | `dss/data_layer/`, `dss/adapters/platform_market_data.py` | 批量优先拉取与本地缓存、市场宽度计算、盘中实时合成、时点新鲜度与防未来函数校验 |
 | **Regime & Features** | `dss/analysis_engine/`, `dss/application/regime_service.py` | 截面技术特征面板计算、`uptrend`/`range`/`downtrend`/`crisis` 市场状态与策略级 Regime Policy |
-| **Strategy & Signal** | `dss/strategies/`, `dss/kernel/registry.py`, `config/strategies.json` | 声明式策略清单加载、主板合规过滤、边缘成本筛选（Edge > 往返成本）、每日信号预算与冷却期 |
+| **Strategy & Signal** | `dss/strategies/`, `dss/kernel/registry.py`, `config/strategies.json` | 声明式策略清单加载、主板合规过滤、整手定仓后核查往返成本、每日信号预算与冷却期 |
 | **Portfolio & Risk** | `dss/domain/portfolio.py`, `dss/domain/risk.py`, `dss/application/use_cases.py` | 多策略 Sleeve 资金权重、ATR 风险单元定仓、同股去重、行业集中度与高相关性持仓上限 |
 | **Execution & Ledger** | `dss/ledger/`, `dss/adapters/sqlite_ledger.py`, `dss/adapters/sim_broker.py` | A 股 T+1/整手/涨跌停约束、双边费用滑点模型、SQLite v3 幂等账本与净值快照 |
 | **Backtest & Validation** | `dss/backtest/`, `dss/performance/` | 本地仓全量回测、Walk-Forward 样本外验证、组合归因、晋级闸门与纸面偏差报告 |
@@ -161,11 +159,62 @@ sequenceDiagram
 
 | Strategy ID | Sleeve | 状态 | 持仓周期 | 资金权重 | Regime Policy | 每日上限 / 冷却 | 核心逻辑 |
 |---|---|---|---|---:|---|---|---|
-| `reversal-lowliq-v1` | `reversal-lowliq` | **启用** | 1–5 日 | 20% | `reversal-v1` | 3 / 5 日 | 主板低成交额组（后 30%）+ 20 日超跌横截面反转，仅 `uptrend`/`range` 交易 |
-| `trend-pullback-v2` | `trend-pullback-v2` | **启用** | 1–10 日 | 40% | `momentum-v1` | 3 / 5 日 | MA20 > MA60 相对强趋势股回踩 MA5/MA10 止跌阳线，含 ATR 止损与移动保本 |
-| `momentum-daily-v2` | `momentum-daily-v2` | **启用** | 1–2 日 | 20% | `momentum-v1` | 3 / 5 日 | 成本感知动量突破，`strategic_score >= 40` 且放量突破，严格控换手 |
-| `oversold-reversal-v2` | `oversold-v2` | **启用** | 1–5 日 | 20% | `oversold-v1` | 3 / 5 日 | 上市 ≥ 1 年主板超跌反弹，基于 RSI 与风控单元退出 |
-| `momentum-daily-v1` / `trend-pullback-v1` / `oversold-reversal-v1` | — | 停用 | — | — | — | — | v1 历史基线策略，保留代码供回测对照 |
+| `size-switch-v1` | `size-switch-v1` | 模拟启用 | 1–5 日 | 100% | `rotation-v1` | 1 / 5 日 | 主板小市值，风格走弱转大盘低波 |
+
+`active-short` 将 10 万元全部纳入预算，按最新权益复投，无固定现金预留。每笔计划止损风险上限为权益的 0.8%，单股市值最多 20%，当前策略最多 3 只。建仓时通常最多用 60%，弱市策略市值上限为 55%。组合总计划止损风险最多 4%。停牌、跳空与成交费用会影响实际损失。整手取整后估算含滑点的往返成本，超过 0.30% 不开仓。原组合 `config/strategies_short_v1.json` 仍采用原风险上限，旧策略保留持仓复核。
+
+在主板上市至少 180 天、20 日均成交额至少 2,000 万元且满足交易条件的股票中，取市值最小的 300 只。如果 20 日收益中位数不高于 −5% 且 5 日收益中位数为负，新买入按大市值、低相对波动选股。其他时间选市值最小的合格标的。限制当日涨跌幅绝对值小于 5%、量比小于 1.5。危机、暴跌或行情不全时限制新增风险。T+1 起按 4% 止损、6% 止盈，第 5 个交易日退出，无法卖出时顺延。
+
+### 持续交易回测
+
+```bash
+.venv/bin/python scripts/compare_active_short.py --windows dev extended holdout
+.venv/bin/python scripts/compare_active_short.py --windows dev extended --research
+```
+
+`dev` 从 2022-05-05 到 2026-12-04，`extended` 从 2021 年初至 2022-04-29，均用于开发。`holdout` 为冻结后首次检验的 2020 年。每段用 10 万元独立启动，段内跨年结转。行情仓需覆盖各段及至少 120 个自然日预热期。各场景均用独立账本，输出清单、净值、逐笔归因及汇总。
+
+`old` 是上一版，`sized` 仅调整其资金配置，`switch` 为当前版本。以上持续交易场景仅记录账户暂停信号。`_tax` 按交易日调整卖出印花税和过户费，同时影响开仓成本过滤。`_pause` 执行日常暂停规则且无人恢复，不能将持续交易的收益当作无人值守的结果。`--research` 还会在开发数据上重放第一轮双策略 `new`、只运行小市值的 `core` 和 `full`、回撤配小市值的 `pair`。更早的策略比较保留在 `scripts/compare_short_term.py`。
+
+### 分钟行情留存
+
+OpenClaw 在 09:30 和 13:00 启动，按北京时间每分钟约第 8 秒采样，覆盖 09:30–11:30、13:00–15:00。场次开始时读取交易日历和沪深在市主板清单，含 ST 和停牌股。清单请求失败时降级到本地日线仓并告警。指数单独取价，覆盖上证指数、深证成指、上证50、沪深300、中证500、中证1000、创业板指。
+
+数据写入 `data/minute_data/minutes.db`（可配置 `MINUTE_DATA_DIR`），SQLite WAL 支持盘中并发读取。精确决策报价仍查交易账本。14:30 策略继续独立取实时价。
+
+| 表 | 每日计划 | 数据语义 |
+|---|---|---|
+| `minute_quotes` | 242 轮 | 每 500 只股票一批，指数独立一批。最新价、买一卖一、日内开高低、昨收、当日累计量额和行情时间。缺失或失效的报价保留状态 |
+| `stock_bars` | 240 轮 | `rt_min` 每轮一次批量请求。09:31 和 13:01 开始，按分钟结束时间存 OHLC、当分钟量额。保留零成交记录，策略应另行判断可交易性 |
+| `minute_batches`、`minute_runtime` | 每轮 | 股票池来源、应收、实收、有效数量、异常原因、整轮耗时和请求数 |
+| `minute_imports` | 迁移时 | 已导入文件、SHA-256 和行数，防止重复导入 |
+
+盘中和回测都要传入实际决策时刻 `as_of`，按北京时间筛选。14:30:00 尚未发布的 14:30 数据不能提前用于决策。快照截面默认要求 100% 有效，示例允许少量停牌，覆盖不足时抛出异常。标准线可能延迟或缺失，调用方需检查行数、连续性和成交量。旧 CSV 和决策补录没有可核验的整批发布时间，仅供非严格研究。指数目前只有快照，不能据此推算分钟内高低价。
+
+```python
+from datetime import datetime
+from dss.config import Config
+from dss.data_layer.minute_store import MinuteStore
+
+store = MinuteStore(Config.MINUTE_DATA_DIR)
+now = datetime.now()
+day = now.strftime("%Y%m%d")
+quotes = store.cross_section(day, "14:29", as_of=now, min_coverage=0.98)
+history = store.series(day, "000300.SH", as_of=now)
+bars = store.bars(day, code="600036.SH", as_of=now)
+market = store.bars(day, slot="14:29", as_of=now)
+```
+
+OpenClaw 场次汇总和运维日报检查缺轮、异常批次、指数异常、股票分钟线不足及超时。日志位于 `data/logs/minute_{morning,afternoon}_YYYYMMDD.log`。报价缺失、字段非法或日期错误时按缺口重试一次。标准线接受当前或上一已结束分钟，按首次记录去重。更早缺口保留告警，不用后续价格填补。
+
+```bash
+# 旧 CSV 幂等导入，保留原文件
+.venv/bin/python scripts/migrate_minutes.py
+# 在线备份到尚不存在的单文件，包含已提交的 WAL 内容并校验完整性
+.venv/bin/python scripts/migrate_minutes.py --backup /tmp/minutes-backup.db
+# 收盘接口测速，临时库隔离，默认对照本地最近收盘日，不检查盘中新鲜度
+.venv/bin/python scripts/probe_minute_feed.py --rounds 5
+```
 
 ### 3.2 运行模式矩阵
 
@@ -259,7 +308,7 @@ TUSHARE_TOKEN=your_tushare_token
 
 # 平台模式与模拟账户初始权益（默认 paper：决策参考 + SQLite v3 模拟账本持久化）
 TRADING_MODE=paper
-ACCOUNT_EQUITY=1000000
+ACCOUNT_EQUITY=100000
 
 # 可选：LLM 配置（仅旧链路/专项分析需要）
 DSS_LLM_PROVIDER=deepseek
@@ -269,6 +318,12 @@ DSS_LLM_BACKEND_URL=https://api.deepseek.com
 ```
 
 ### 6.2 平台日常运维命令
+
+默认模拟账户本金为 10 万元，使用 `data/decisions.db`。本金与文件名独立。切换前的交易和净值保留在同库 `archive_*` 表，使用 `.venv/bin/python -m dss.platform_cli history --include-legacy` 查看历史平仓。旧记录不参与当前资金、持仓、风控与绩效计算。日常执行按当时报价模拟，原有费用和滑点仍计入成本。指定历史日期或本地仓回退至往日时，默认使用 `data/replays/YYYYMMDD/` 中的独立账本和报告。
+
+连续 5 笔净亏损或权益回撤达到 10% 时暂停新增仓位，继续处理退出。用 `.venv/bin/python -m dss.platform_cli status` 查看原因。人工复核决定恢复后，运行 `.venv/bin/python -m dss.platform_cli reset-risk --reason "填写复核结论"`，系统记录原因并重新开始统计风控区间。
+
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ```bash
 # 1. 每日运行（14:30 盘中实时合成 / 盘后自动优先读本地仓）
@@ -304,8 +359,10 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 # 超短线尾盘分析（14:30 后买入，次日早盘卖出参考）
 .venv/bin/python -m dss.interface_layer.tail_analysis --top 5
 
-# 分钟级数据采集
+# 分钟级数据采集与覆盖检查
+.venv/bin/python -m dss.interface_layer.minute_collector --session morning
 .venv/bin/python -m dss.interface_layer.minute_collector --session afternoon
+.venv/bin/python scripts/minute_coverage_report.py --date 20261211
 
 # 尾盘推荐反馈验证与权重优化闭环
 .venv/bin/python -m dss.optimization_engine.run_feedback_loop --mode verify-optimize

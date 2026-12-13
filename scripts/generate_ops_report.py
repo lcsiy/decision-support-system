@@ -4,10 +4,8 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import sys
-from typing import Optional
 from datetime import datetime
 from pathlib import Path
 
@@ -20,73 +18,44 @@ from dss.config import Config
 from dss.data_layer.warehouse import Warehouse
 from dss.governance.monitoring import Alert, build_ops_report, check_alerts, write_alerts
 from dss.performance.metrics import PerformanceEngine
-from scripts.baseline_performance import dedup_trades
-
-
-def latest_daily(daily_dir: Path, report_dir: Optional[Path] = None):
-    candidates = []
-    if report_dir is not None:
-        for path in sorted(glob.glob(str(report_dir / "platform_daily_*.json"))):
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            d = str(data.get("trade_date") or "")
-            if d:
-                candidates.append((d, Path(path), data))
-    for path in sorted(glob.glob(str(daily_dir / "*_swing.json"))):
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        d = str(data.get("date") or "")
-        if d:
-            candidates.append((d, Path(path), data))
-    if not candidates:
-        return None, None
-    candidates.sort(key=lambda item: item[0])
-    _, path, data = candidates[-1]
-    return path, data
+from dss.adapters.platform_market_data import PlatformMarketDataAdapter
+from dss.data_layer.batch_client import TushareBatchClient
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="DSS 运维日报")
     parser.add_argument("--date", default=datetime.now().strftime("%Y%m%d"))
+    parser.add_argument("--sync-close", action="store_true", help="盘后增量补齐行情并报告缺口")
     args = parser.parse_args()
 
-    pool_path = _PROJECT_ROOT / "data" / "swing" / "swing_pool.json"
-    history = json.loads(pool_path.read_text(encoding="utf-8")).get("trade_history", []) if pool_path.exists() else []
-    history, _ = dedup_trades(history)
-    report = PerformanceEngine().from_trades(history, weight=1 / 3, benchmark_pct=None)
-
-    latest_path, latest = latest_daily(
-        _PROJECT_ROOT / "data" / "swing" / "daily",
-        _PROJECT_ROOT / "data" / "reports",
-    )
-    off_mode = Config.TRADING_MODE == "off"
-    # off 模式不写每日决策快照，缺 daily 是预期，不应报 stale
-    data_ok = latest is not None or off_mode
-    latest_date = str((latest or {}).get("trade_date") or (latest or {}).get("date") or "")
-    stale = bool(latest_date and latest_date < args.date and not off_mode)
-    risk_triggers = []
-    if latest:
-        for sell in latest.get("pool_review", {}).get("sell_decisions", []):
-            if str(sell.get("reason", "")).startswith("RULE_"):
-                risk_triggers.append(f"{sell.get('ts_code')} {sell.get('reason')}")
-
+    report = PerformanceEngine().from_trades([])
+    path = Config.REPORT_DIR / f"platform_daily_{args.date}.json"
+    latest = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    expected = Config.TRADING_MODE == "paper"
+    risk_triggers = [latest["risk_pause"]] if latest.get("risk_pause") else []
+    failed = [f for f in latest.get("failures", []) if f.get("stage") != "allocation"]
+    confirmed = False
     strategy_metrics = {}
     positions = {}
     db_path = Path(Config.DB_PATH)
     if db_path.exists():
-        from dss.ledger.db import connect
+        from dss.ledger.db import init_db
 
-        conn = connect(db_path)
+        conn = init_db(db_path)
         try:
-            perf = PerformanceEngine().from_ledger_by_strategy(conn, weight=1 / 3)
+            perf = PerformanceEngine().from_ledger_by_strategy(conn, initial_equity=Config.ACCOUNT_EQUITY)
             strategy_metrics = {
                 sid: rep.metrics for sid, rep in perf.by_strategy.items()
             }
-            if perf.combined.metrics.get("count", 0) > 0:
-                report = perf.combined
+            report = perf.combined
+            confirmed = bool(conn.execute(
+                "SELECT 1 FROM equity_snapshots WHERE snapshot_date=?", (args.date,)
+            ).fetchone())
             open_rows = conn.execute(
                 """
                 SELECT ts_code, strategy_id, sleeve_id, entry_price, quantity, hold_days_trading
                   FROM positions
-                 WHERE status = 'open'
+                 WHERE status = 'open' AND legacy=0 AND strategy_id!='swing-legacy'
                  ORDER BY entry_date, position_id
                 """
             ).fetchall()
@@ -100,12 +69,19 @@ def main() -> int:
         finally:
             conn.close()
 
-    if not positions and pool_path.exists():
-        for entry in json.loads(pool_path.read_text(encoding="utf-8")).get("pool", []):
-            positions[entry.get("ts_code")] = {
-                "buy_price": entry.get("buy_price"),
-                "hold_days": entry.get("hold_days"),
-            }
+    sync_error = ""
+    now = datetime.now()
+    if args.sync_close or (expected and args.date == now.strftime("%Y%m%d") and now.strftime("%H%M") >= "1515"):
+        try:
+            close_warehouse = Warehouse(Config.DATA_DIR / "warehouse" / "market.db")
+            try:
+                adapter = PlatformMarketDataAdapter(close_warehouse, TushareBatchClient(warehouse=close_warehouse))
+                result = adapter.sync_up_to(args.date)
+                sync_error = str(result["errors"]) if result.get("errors") else ""
+            finally:
+                close_warehouse.close()
+        except Exception as exc:
+            sync_error = str(exc)
 
     data_audit = None
     warehouse_path = Config.DATA_DIR / "warehouse" / "market.db"
@@ -119,22 +95,51 @@ def main() -> int:
             warehouse.close()
 
     alerts = check_alerts(
-        data_ok=data_ok,
-        stale_data=stale,
+        data_ok=not expected or confirmed,
+        stale_data=expected and latest.get("trade_date") != args.date,
         risk_triggers=risk_triggers,
-        execution_failures=[],
+        execution_failures=[str(f) for f in failed],
         blocked_by_data=bool(data_audit and data_audit.get("blocked_by_data")),
         data_reasons=(data_audit or {}).get("reasons", []),
     )
-    if off_mode:
+    if expected and not (confirmed and latest.get("persisted")):
+        alerts.append(Alert("critical", "MISSING_RUN", f"{args.date} 未找到当天模拟决策与净值，请检查调度"))
+    if latest.get("blocked_by_data"):
+        alerts.append(Alert("critical", "DATA_BLOCKED", latest.get("data_error", "行情缺失")))
+    if sync_error:
+        alerts.append(Alert("warning", "CLOSE_SYNC", sync_error))
+    if Config.TRADING_MODE == "off":
         alerts.append(Alert("info", "MODE_OFF", "TRADING_MODE=off：只报告不交易"))
+    minute_summary = ""
+    if expected and db_path.exists():
+        from scripts.minute_coverage_report import build_coverage, required_for_day
+
+        try:
+            required = required_for_day(db_path, args.date)
+            coverage = build_coverage(args.date, required, Config.MINUTE_DATA_DIR)
+            missing = [r["ts_code"] for r in coverage["symbols"] if not r["windows"].get("exact_1430")]
+            if required:
+                minute_summary = f"14:30 持仓及信号分钟覆盖 {len(required)-len(missing)}/{len(required)}"
+            from dss.data_layer.minute_store import MinuteStore, session_health
+            store = MinuteStore(Config.MINUTE_DATA_DIR)
+            for period, label in (("morning", "上午"), ("afternoon", "下午")):
+                health = session_health(store, args.date, period)
+                if health["missing"] or health["incomplete"] or health["thin_bars"]:
+                    alerts.append(Alert("warning", "MINUTE_GAP",
+                                        f"{label}缺 {len(health['missing'])} 轮，异常 {len(health['incomplete'])} 轮，股票分钟线不足 {len(health['thin_bars'])} 轮"))
+            if missing:
+                alerts.append(Alert("warning", "MINUTE_GAP", "14:30 缺少报价 " + "、".join(missing)))
+        except Exception as exc:
+            alerts.append(Alert("warning", "MINUTE_CHECK", f"分钟覆盖检查失败 {exc}"))
     alert_path = Config.AUDIT_DIR / "alerts.jsonl"
     write_alerts(alerts, alert_path)
 
     content = build_ops_report(
         args.date, alerts, report.metrics, positions, data_audit, strategy_metrics,
     )
-    report_dir = _PROJECT_ROOT / "data" / "reports"
+    if minute_summary:
+        content += f"\n\n{minute_summary}\n"
+    report_dir = Config.REPORT_DIR
     report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / f"ops_report_{args.date}.md"
     report_path.write_text(content, encoding="utf-8")

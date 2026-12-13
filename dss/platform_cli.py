@@ -18,6 +18,7 @@ import importlib
 import json
 import sys
 from datetime import datetime
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -26,8 +27,12 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from dss.adapters.platform_market_data import PlatformMarketDataAdapter
+from dss.adapters.sim_broker import SimBroker
+from dss.application.order_service import OrderService
 from dss.adapters.sqlite_ledger import SqliteLedgerAdapter
 from dss.application.use_cases import ReviewPositions
+from dss.application.session import capital_sleeves, marked_portfolio, review_snapshot
+from dss.application.regime_service import strategy_decisions
 from dss.bootstrap import build_platform
 from dss.config import Config
 from dss.controls.trading_guard import TradingGuard
@@ -36,7 +41,7 @@ from dss.data_layer.data_status import DataUnavailable
 from dss.data_layer.trading_calendar import TradeCalendar, normalize_date
 from dss.data_layer.warehouse import Warehouse
 from dss.decision_core.swing_pool import SwingPool
-from dss.domain.models import MarketSnapshot, Position, Signal, SignalAction, Trade
+from dss.domain.models import MarketSnapshot, OrderIntent, Signal, SignalAction, Trade
 from dss.governance.monitoring import Alert, write_alerts
 from dss.kernel.config import ConfigSnapshot, StrategyManifest, load_manifests
 from dss.kernel.registry import StrategyRegistry
@@ -83,40 +88,46 @@ def load_strategy_registry(
     registry = StrategyRegistry()
     for manifest in manifests:
         strategy = _instantiate_strategy(manifest.class_path)
+        profile = dict(strategy.metadata.risk_profile)
+        if "risk_per_trade_pct" in manifest.config:
+            profile["risk_per_trade_pct"] = float(manifest.config["risk_per_trade_pct"])
+        if "max_round_trip_pct" in manifest.config:
+            ceiling = float(manifest.config["max_round_trip_pct"])
+            if not 0 < ceiling <= 1:
+                raise ValueError("往返成本上限应为百分数 (0, 1]")
+            profile.update(account_sizing=True, max_round_trip_pct=ceiling)
+        if "allocation" in manifest.config:
+            profile["allocation"] = str(manifest.config["allocation"])
+            if profile["allocation"] == "active-short" and not profile.get("max_round_trip_pct"):
+                raise ValueError("主动短线必须设置往返成本上限")
+        if "max_positions" in manifest.config:
+            slots = manifest.config["max_positions"]
+            if profile.get("allocation") != "active-short" or type(slots) is not int or not 1 <= slots <= 5:
+                raise ValueError("主动短线策略持仓数须为 1 到 5 的整数")
+            profile["max_positions"] = slots
+        weight = float(manifest.config.get("capital_weight", strategy.metadata.capital_weight))
+        if "capital_weight" in manifest.config and not 0 < weight <= 1:
+            raise ValueError("资金权重须在 (0, 1]")
+        strategy.metadata = replace(strategy.metadata, risk_profile=profile, capital_weight=weight)
+        budget = getattr(strategy, "budget", None)
+        if budget:
+            budget.max_per_day = int(manifest.config.get("max_per_day", budget.max_per_day))
+            budget.cooldown_days = int(manifest.config.get("cooldown_days", budget.cooldown_days))
+            if budget.cooldown_days < 0 or budget.max_per_day < 1:
+                raise ValueError(f"{manifest.strategy_id} 信号预算非法")
         registry.register_from_manifest(strategy, manifest)
     registry.validate_manifests(manifests)
     snapshot = ConfigSnapshot({"strategies": [m.to_dict() for m in manifests]})
     return registry, manifests, snapshot.digest
 
 
-def _build_calendar_from_warehouse(warehouse: Warehouse, fallback_date: str) -> TradeCalendar:
-    try:
-        rows = warehouse.conn.execute(
-            "SELECT DISTINCT trade_date FROM daily ORDER BY trade_date"
-        ).fetchall()
-        days = {str(r[0]): True for r in rows if r and r[0]}
-    except Exception:  # noqa: BLE001
-        days = {}
-    days[normalize_date(fallback_date)] = True
-    return TradeCalendar(days=days)
-
-
-def _trading_days_held(warehouse: Optional[Warehouse], entry_date: str, trade_date: str) -> int:
-    start = normalize_date(entry_date)
-    end = normalize_date(trade_date)
-    if end <= start:
-        return 0
-    if warehouse is not None:
-        try:
-            row = warehouse.conn.execute(
-                "SELECT COUNT(DISTINCT trade_date) FROM daily WHERE trade_date > ? AND trade_date <= ?",
-                (start, end),
-            ).fetchone()
-            if row and row[0] is not None and int(row[0]) > 0:
-                return int(row[0])
-        except Exception:  # noqa: BLE001
-            pass
-    return max(1, (datetime.strptime(end, "%Y%m%d") - datetime.strptime(start, "%Y%m%d")).days)
+def _sessions(adapter, ledger, date):
+    if hasattr(adapter, "sessions"):
+        days = adapter.sessions(date)
+    else:
+        days = [r[0] for r in ledger.conn.execute(
+            "SELECT snapshot_date FROM equity_snapshots WHERE snapshot_date<=?", (date,))]
+    return sorted({day for day in days if day <= date} | {date})
 
 
 def _render_daily_markdown(payload: Dict[str, Any]) -> str:
@@ -131,6 +142,11 @@ def _render_daily_markdown(payload: Dict[str, Any]) -> str:
         f"- 配置哈希: `{payload.get('config_hash', '')[:16]}` | 启用策略: {', '.join(payload.get('enabled_strategies', [])) or '无'}",
         f"- 市场状态: regime=`{regime.get('regime', 'unknown')}` | 战略分=`{regime.get('strategic_score', 0)}` | 宽度=`{regime.get('breadth_today', 0)}` | data_complete=`{regime.get('data_complete', False)}`",
     ]
+    if payload.get("run_kind") == "backfill":
+        lines.append("- 历史补跑，单独标记，不作为当时的实时成交证据。")
+    if payload.get("risk_pause"):
+        action = "回测诊断组记录触发原因，继续交易" if payload.get("risk_observation_only") else "风控暂停新增仓位，仍复核卖出"
+        lines.append(f"- {action}。{payload['risk_pause']}")
     if payload.get("blocked_by_data"):
         lines.append(f"- ⚠️ 数据阻断: `{payload.get('data_error', 'DataUnavailable')}`（禁止新开仓）")
 
@@ -151,14 +167,14 @@ def _render_daily_markdown(payload: Dict[str, Any]) -> str:
     buys = payload.get("buys", [])
     lines.extend(["", "## 2. 新开仓参考建议（买入）", ""])
     if buys:
-        lines.append("| 策略 | Sleeve | 代码 | 名称 | 建议股数 | 参考价 | 止损价 | 目标价 | 理由 |")
-        lines.append("|---|---|---|---|---:|---:|---:|---:|---|")
+        lines.append("| 策略 | Sleeve | 代码 | 名称 | 建议股数 | 参考价 | 预计往返成本 | 止损价 | 目标价 | 理由 |")
+        lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---|")
         for b in buys:
             stop = f"{b['stop_price']:.2f}" if b.get("stop_price") else "-"
             target = f"{b['target_price']:.2f}" if b.get("target_price") else "-"
             lines.append(
                 f"| {b['strategy_id']} | {b['sleeve_id']} | {b['ts_code']} | {b.get('name', '')} "
-                f"| {b['qty']} | {b['price']:.2f} | {stop} | {target} | {b.get('reason', '')} |"
+                f"| {b['qty']} | {b['price']:.2f} | {b['round_trip_pct']:.3f}% | {stop} | {target} | {b.get('reason', '')} |"
             )
     else:
         lines.append("- 无新开仓建议")
@@ -186,12 +202,14 @@ def _render_daily_markdown(payload: Dict[str, Any]) -> str:
         f"- 权益: `{acct.get('equity', 0):,.2f}` | 现金: `{acct.get('cash', 0):,.2f}` | 持仓市值: `{acct.get('gross_exposure', 0):,.2f}`",
         f"- 已实现净盈亏: `{acct.get('realized_pnl', 0):+,.2f}` | 未实现浮盈: `{acct.get('unrealized_pnl', 0):+,.2f}`",
     ])
+    perf = payload.get("performance", {})
+    lines.append(f"- 账户累计收益 {perf.get('return_pct', 0):+.3f}% | 最大回撤 {perf.get('max_drawdown_pct', 0):.2f}%")
     by_strategy = payload.get("by_strategy_metrics", {})
     if by_strategy:
         lines.append("")
         for sid, m in sorted(by_strategy.items()):
             lines.append(
-                f"- `{sid}`: 笔数 {m.get('count', 0)} | 胜率 {m.get('win_rate', 0):.2f}% | "
+                f"- `{sid}`: 净盈亏 {m.get('net_pnl', 0):+,.2f} 元 | 笔数 {m.get('count', 0)} | 胜率 {m.get('win_rate', 0):.2f}% | "
                 f"单笔期望 {m.get('avg_pnl_pct', 0):+.2f}% | 最大回撤 {m.get('max_drawdown_pct', 0):.2f}%"
             )
 
@@ -221,19 +239,22 @@ def run_platform_daily(
     market_data: Optional[Any] = None,
     initial_equity: Optional[float] = None,
     fee_model: Optional[FeeModel] = None,
+    replay=None,
 ) -> Dict[str, Any]:
     """执行一次多策略平台日度循环，产出参考报告并按模式持久化模拟成交到账本 v3。"""
     registry, manifests, cfg_digest = load_strategy_registry(manifest_path)
+    if replay is not None:
+        if not db_path or not report_dir or market_data is None or Path(db_path).resolve() == Path(Config.DB_PATH).resolve():
+            raise ValueError("回放必须使用独立账本、报告目录和行情源")
+        if replay.registry:
+            registry = replay.registry
     effective_mode = (mode if mode is not None else Config.TRADING_MODE or "paper").strip().lower()
     guard = TradingGuard(mode=effective_mode)
-    kill_active = guard.kill_switch_active()
+    kill_active = guard.kill_switch_active() if replay is None else False
     persist = (effective_mode == "paper") and (not dry_run) and (not kill_active)
 
     fees = fee_model or FeeModel()
-    ledger = SqliteLedgerAdapter(
-        db_path=str(db_path or Config.DB_PATH),
-        initial_equity=initial_equity if initial_equity is not None else Config.ACCOUNT_EQUITY,
-    )
+    ledger = None
     wh_owned: Optional[Warehouse] = None
     adapter = market_data
 
@@ -248,6 +269,19 @@ def run_platform_daily(
             latest = adapter.latest_warehouse_date()
             if latest:
                 resolved_date = latest
+
+        audit_dir = Config.AUDIT_DIR
+        if replay is None and resolved_date != datetime.now().strftime("%Y%m%d"):
+            # 包括 --no-sync 自动取到上一交易日的情况，避免补跑污染日常账户。
+            backfill = Config.DATA_DIR / "replays" / resolved_date
+            if db_path is None or Path(db_path).resolve() == Path(Config.DB_PATH).resolve():
+                db_path = backfill / "ledger.db"
+            report_dir = report_dir or backfill
+            audit_dir = Path(report_dir)
+        ledger = SqliteLedgerAdapter(
+            db_path=str(db_path or Config.DB_PATH),
+            initial_equity=initial_equity if initial_equity is not None else Config.ACCOUNT_EQUITY,
+        )
 
         blocked_by_data = False
         data_error = ""
@@ -267,25 +301,54 @@ def run_platform_daily(
             )
             write_alerts(
                 [Alert("warning", "DATA_UNAVAILABLE", f"关键行情不可用，禁止新开仓: {data_error}")],
-                Config.AUDIT_DIR / "alerts.jsonl",
+                audit_dir / "alerts.jsonl",
             )
 
+        sessions = _sessions(adapter, ledger, resolved_date)
+        if snapshot.trade_date != resolved_date or snapshot.index_state.get("data_complete") is False:
+            blocked_by_data = True
+            data_error = data_error or snapshot.index_state.get("error", "行情日期或完整性异常")
+            if snapshot.trade_date != resolved_date:
+                snapshot = replace(snapshot, trade_date=resolved_date, features={})
+        if persist:
+            ledger.begin_cycle()
+        if persist and ledger.conn.execute(
+                "SELECT 1 FROM equity_snapshots WHERE snapshot_date>?", (resolved_date,)).fetchone():
+            raise ValueError("不能向已有后续净值的账户回填交易，请使用独立回放账本")
         names = adapter.name_map() if hasattr(adapter, "name_map") else {}
         sectors = adapter.sector_map() if hasattr(adapter, "sector_map") else {}
         features = snapshot.features or {}
 
         # 1. 先审查现有持仓（卖出优先于新开仓，释放现金）
         open_before = ledger.positions()
+        broker = SimBroker()
+        sell_service = OrderService(broker)
+        cash_before = ledger.cash()
+        snapshot = review_snapshot(snapshot, open_before, sessions)
+        marks = {p.ts_code: features.get(p.ts_code, {}).get("close") or ledger.latest_mark(p)
+                 for p in open_before}
+        stale = [p.ts_code for p in open_before if not features.get(p.ts_code, {}).get("close")]
+        if stale:
+            blocked_by_data = True
+            data_error = data_error or "持仓缺少报价，沿用上次估值 " + ",".join(stale)
+        ledger.restore_budgets(registry, resolved_date, sessions)
         review_runner = ReviewPositions(registry)
-        reviews = review_runner.run(open_before, snapshot)
+        reviews = review_runner.run([p for p in open_before if p.strategy_id != "manual"], snapshot)
         review_by_pos = {(r.strategy_id, r.ts_code): r for r in reviews}
 
         sells: List[Dict[str, Any]] = []
-        sell_failures: List[Dict[str, str]] = []
+        sell_failures = list(review_runner.failures)
+        if sell_failures:
+            blocked_by_data = True
+            data_error = "部分持仓复核失败，请人工核对"
         for pos in open_before:
             feat = features.get(pos.ts_code, {})
-            close_px = float(feat.get("close") or pos.entry_price)
-            hold_days = _trading_days_held(wh_owned, pos.entry_date, resolved_date)
+            close_px = float(marks[pos.ts_code])
+            hold_days = snapshot.index_state["trading_days_map"][pos.position_id]
+            if persist:
+                ledger.update_open_position(pos.position_id, close_px, hold_days)
+            if pos.ts_code in stale:
+                continue
             rev = review_by_pos.get((pos.strategy_id, pos.ts_code))
             if rev is not None and rev.action in (SignalAction.SELL, SignalAction.REDUCE):
                 if pos.entry_date >= resolved_date:
@@ -296,7 +359,8 @@ def run_platform_daily(
                         "error": "T+1 限制，当日买入不可卖出",
                     })
                     continue
-                if feat.get("suspended") or float(feat.get("pct_chg") or 0) <= -9.8:
+                if (feat.get("suspended") or feat.get("vol") == 0
+                        or float(feat.get("pct_chg") or 0) <= (-4.8 if feat.get("is_st") else -9.8)):
                     sell_failures.append({
                         "stage": "sell_tradability",
                         "strategy_id": pos.strategy_id,
@@ -304,23 +368,26 @@ def run_platform_daily(
                         "error": "停牌或跌停无法成交，顺延",
                     })
                     continue
-                exit_px = float(rev.exit_price or close_px or pos.entry_price)
+                exit_px = close_px
                 fee_info = fees.calculate(exit_px, pos.qty, "sell")
-                pnl_pct = round((exit_px - pos.entry_price) / pos.entry_price * 100.0, 2) if pos.entry_price > 0 else 0.0
+                basis = pos.qty * pos.entry_price + ledger.buy_cost(pos.position_id)
+                proceeds = round(exit_px * pos.qty - fee_info["total_fees"], 2)
+                pnl_pct = round((proceeds - basis) / basis * 100, 4)
                 status_label = "filled_paper" if persist else "advisory_only"
                 if persist:
-                    trade = Trade(
-                        trade_id=f"fill-{resolved_date}-{pos.position_id}-sell",
-                        position_id=pos.position_id,
-                        strategy_id=pos.strategy_id,
-                        sleeve_id=pos.sleeve_id,
-                        ts_code=pos.ts_code,
-                        side="sell",
-                        price=exit_px,
-                        qty=pos.qty,
-                        trade_date=resolved_date,
-                        fees=round(fee_info["total_fees"] - fee_info["slippage"], 2),
-                        slippage=fee_info["slippage"],
+                    submission = sell_service.submit(OrderIntent(
+                        f"{resolved_date}-{pos.position_id}-sell", pos.strategy_id, pos.sleeve_id,
+                        pos.ts_code, "sell", pos.qty, exit_px, snapshot.as_of, rev.reason,
+                    ))
+                    if not submission.order_id or submission.error:
+                        sell_failures.append({"stage": "execution", "ts_code": pos.ts_code,
+                                              "error": submission.error or "卖单未接收"})
+                        blocked_by_data = True
+                        data_error = "卖单异常，禁止新开仓"
+                        continue
+                    trade = broker.fill_at_quote(
+                        submission.order_id, position_id=pos.position_id, costs=fee_info,
+                        trade_id=f"fill-{resolved_date}-{pos.position_id}-sell", date=resolved_date,
                     )
                     ledger.record_fill(
                         trade,
@@ -346,34 +413,59 @@ def run_platform_daily(
                     "qty": pos.qty,
                     "entry_price": pos.entry_price,
                     "exit_price": exit_px,
+                    "entry_date": pos.entry_date,
+                    "net_pnl": round(proceeds - basis, 2),
+                    "proceeds": proceeds,
                     "pnl_pct": pnl_pct,
                     "reason": rev.reason or "STRATEGY_EXIT",
                     "status": status_label,
                 })
-            elif persist and close_px > 0:
-                ledger.update_open_position(pos.position_id, close_px, hold_days)
 
-        # 2. 通过 TradingKernel 生成新开仓信号、组合分配与风控
-        calendar = _build_calendar_from_warehouse(wh_owned, resolved_date) if wh_owned is not None else TradeCalendar({resolved_date: True})
-        kernel_mode = "paper" if effective_mode == "paper" else effective_mode
+        portfolio = marked_portfolio(open_before, cash_before, marks, sells)
+        portfolio["strategy_decisions"] = strategy_decisions(registry, snapshot.index_state)
+        portfolio["buy_cost"] = lambda px, qty: fees.calculate(px, qty, "buy")["total_fees"]
+        portfolio["round_trip_pct"] = fees.round_trip_pct
+        pause = ledger.risk_pause(resolved_date, portfolio["equity"], persist,
+                                  [] if persist else [s["net_pnl"] for s in sells])
+        if kill_active:
+            pause = "全局停机"
+        kernel_mode = effective_mode if persist else "shadow"
+        if effective_mode == "live":
+            raise NotImplementedError("尚未接入真实券商")
+        calendar = TradeCalendar({d: True for d in sessions})
         platform = build_platform(
             kernel_mode,
             registry,
             calendar,
             market_data=_StaticSnapshotAdapter(snapshot),
+            broker=broker,
             ledger=ledger,
         )
+        sleeve_ids = {m.strategy_id: m.sleeve_id for m in manifests}
+        alloc = platform.kernel.allocator
+        if replay is not None and replay.registry:
+            sleeve_ids = {s.metadata.strategy_id: sleeve_ids.get(s.metadata.strategy_id, s.metadata.strategy_id)
+                          for s in registry.enabled()}
+            alloc.max_positions_per_strategy = replay.max_positions
+        alloc.sleeves = capital_sleeves(registry, sleeve_ids, portfolio,
+                                        alloc.cash_buffer_pct, alloc.max_positions_per_strategy)
         run_res = platform.kernel.run_once(
             resolved_date,
             blocked_by_data=blocked_by_data,
             sectors=sectors,
+            portfolio_state=portfolio,
+            correlation_provider=getattr(adapter, "correlations", None),
+            pause_reason="" if replay is not None and replay.observe_pause else pause,
         )
 
         signal_by_key: Dict[Tuple[str, str], Signal] = {
             (s.strategy_id, s.ts_code): s for s in run_res["signals"]
         }
         buys: List[Dict[str, Any]] = []
-        for intent in run_res["intents"]:
+        submitted = {item.intent.intent_id: item.order_id for item in run_res["executions"]
+                     if item.order_id and not item.duplicate}
+        accepted = [i for i in run_res["intents"] if i.intent_id in submitted]
+        for intent in (accepted if persist else run_res["intents"]):
             sig = signal_by_key.get((intent.strategy_id, intent.ts_code))
             stop_px = sig.stop_price if sig is not None else round(intent.price * 0.95, 2)
             target_px = sig.target_price if sig is not None else None
@@ -381,18 +473,10 @@ def run_platform_daily(
             if persist:
                 fee_info = fees.calculate(intent.price, intent.qty, "buy")
                 pos_id = f"pos-{resolved_date}-{intent.strategy_id}-{intent.ts_code}"
-                trade = Trade(
+                trade = broker.fill_at_quote(
+                    submitted[intent.intent_id], position_id=pos_id, costs=fee_info,
                     trade_id=f"fill-{resolved_date}-{intent.strategy_id}-{intent.ts_code}-buy",
-                    position_id=pos_id,
-                    strategy_id=intent.strategy_id,
-                    sleeve_id=intent.sleeve_id,
-                    ts_code=intent.ts_code,
-                    side="buy",
-                    price=intent.price,
-                    qty=intent.qty,
-                    trade_date=resolved_date,
-                    fees=round(fee_info["total_fees"] - fee_info["slippage"], 2),
-                    slippage=fee_info["slippage"],
+                    date=resolved_date,
                 )
                 ledger.record_fill(
                     trade,
@@ -425,6 +509,7 @@ def run_platform_daily(
                 "sector": sectors.get(intent.ts_code, "unknown"),
                 "qty": intent.qty,
                 "price": intent.price,
+                "round_trip_pct": round(fees.round_trip_pct(intent.price, intent.qty), 4),
                 "stop_price": stop_px,
                 "target_price": target_px,
                 "reason": intent.reason,
@@ -440,12 +525,13 @@ def run_platform_daily(
         open_rows: List[Dict[str, Any]] = []
         for pos in open_after:
             feat = features.get(pos.ts_code, {})
-            mark_px = float(feat.get("close") or pos.entry_price)
+            mark_px = float(feat.get("close") or marks.get(pos.ts_code) or pos.entry_price)
             mv = mark_px * pos.qty
             gross_exposure += mv
-            u_pnl = (mark_px - pos.entry_price) * pos.qty
+            basis = pos.entry_price * pos.qty + ledger.buy_cost(pos.position_id)
+            u_pnl = mv - basis
             unrealized_pnl += u_pnl
-            u_pct = round((mark_px - pos.entry_price) / pos.entry_price * 100.0, 2) if pos.entry_price > 0 else 0.0
+            u_pct = round(u_pnl / basis * 100, 2)
             open_rows.append({
                 "position_id": pos.position_id,
                 "strategy_id": pos.strategy_id,
@@ -456,6 +542,9 @@ def run_platform_daily(
                 "qty": pos.qty,
                 "entry_price": pos.entry_price,
                 "mark_price": mark_px,
+                "stale": pos.ts_code in stale,
+                "net_pnl": round(u_pnl, 2),
+                "held_sessions": snapshot.index_state["trading_days_map"].get(pos.position_id, 0),
                 "stop_price": pos.stop_price,
                 "unrealized_pct": u_pct,
             })
@@ -463,6 +552,12 @@ def run_platform_daily(
         realized_pnl = ledger.realized_pnl(include_legacy=False)
         equity_after = round(cash_after + gross_exposure, 2)
         if persist:
+            if abs(ledger.initial_equity + realized_pnl + unrealized_pnl - equity_after) > .02:
+                raise ValueError("成交现金流与账户盈亏不一致，检查初始本金和账本")
+            ledger.record_daily_state(resolved_date, run_res["signals"] if not blocked_by_data else [], open_rows, {
+                sl.strategy_id: ledger.initial_equity * (1 - alloc.cash_buffer_pct) * sl.capital_weight
+                for sl in alloc.sleeves.values()
+            })
             ledger.record_equity_snapshot(
                 resolved_date,
                 equity=equity_after,
@@ -470,16 +565,21 @@ def run_platform_daily(
                 gross_exposure=gross_exposure,
                 realized_pnl=realized_pnl,
                 unrealized_pnl=unrealized_pnl,
+                benchmark_close=snapshot.index_state.get("benchmark_close"),
             )
 
-        perf = PerformanceEngine().from_ledger_by_strategy(ledger.conn, weight=1 / 3)
+        perf = PerformanceEngine().from_ledger_by_strategy(ledger.conn, initial_equity=ledger.initial_equity)
+        if persist:
+            attributed = sum(v.metrics.get("net_pnl", 0) for v in perf.by_strategy.values())
+            if abs(attributed + ledger.initial_equity - equity_after) > .02:
+                raise ValueError("分策略净盈亏与账户权益不一致")
         by_strategy_metrics = {
             sid: rep.metrics for sid, rep in perf.by_strategy.items()
         }
 
         regime_summary = {
             k: v for k, v in (snapshot.index_state or {}).items()
-            if k != "snapshot"
+            if k not in ("snapshot", "trading_days_map")
         }
         payload: Dict[str, Any] = {
             "trade_date": resolved_date,
@@ -487,6 +587,19 @@ def run_platform_daily(
             "mode": effective_mode,
             "persisted": persist,
             "kill_switch_active": kill_active,
+            "risk_pause": pause,
+            "risk_observation_only": bool(replay and replay.observe_pause),
+            "data_as_of": snapshot.as_of,
+            "run_kind": ("replay" if replay else "backfill" if resolved_date != datetime.now().strftime("%Y%m%d")
+                         else "intraday" if snapshot.is_intraday else "close"),
+            "quote_time": snapshot.breadth.get("quote_time"),
+            "quote_coverage": snapshot.breadth.get("coverage"),
+            "quote_coverage_pct": snapshot.breadth.get("coverage_pct"),
+            "signals": [asdict(sig) for sig in run_res["signals"]],
+            "initial_equity": ledger.initial_equity,
+            "sleeve_budgets": {k: round(v.nav, 2) for k, v in alloc.sleeves.items()},
+            "correlation_pairs": len(run_res["portfolio"].get("correlations", {})),
+            "performance": perf.combined.metrics,
             "config_hash": cfg_digest,
             "enabled_strategies": [s.metadata.strategy_id for s in registry.enabled()],
             "data_source": snapshot.source,
@@ -510,9 +623,26 @@ def run_platform_daily(
 
         out_dir = Path(report_dir or Config.REPORT_DIR)
         out_dir.mkdir(parents=True, exist_ok=True)
+        if persist:
+            audit = dict(payload, features=snapshot.features if replay is None else {},
+                         policy={sid: d.to_audit() if hasattr(d.snapshot, "input_hash_payload")
+                                 else d.label for sid, d in portfolio["strategy_decisions"].items()})
+            if replay is None:
+                audit.update(bars=[asdict(bar) for bar in snapshot.bars], breadth=snapshot.breadth)
+            ledger.save_snapshot(snapshot, audit)
+            ledger.finish_cycle()
+            if replay is None and (pause or blocked_by_data):
+                alerts = [Alert("critical", "RISK_PAUSE" if pause else "DATA_BLOCKED",
+                                pause or data_error, {"trade_date": resolved_date})]
+                write_alerts(alerts, audit_dir / "alerts.jsonl")
         md_text = _render_daily_markdown(payload)
         md_path = out_dir / f"platform_daily_{resolved_date}.md"
         json_path = out_dir / f"platform_daily_{resolved_date}.json"
+        if json_path.exists() and (not persist or blocked_by_data or payload["run_kind"] == "backfill") and json.loads(
+                json_path.read_text(encoding="utf-8")).get("persisted"):
+            suffix = datetime.now().strftime("%H%M%S%f")
+            md_path = out_dir / f"attempt_{resolved_date}_{suffix}.md"
+            json_path = md_path.with_suffix(".json")
         md_path.write_text(md_text, encoding="utf-8")
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
         payload["report_md"] = str(md_path)
@@ -520,7 +650,8 @@ def run_platform_daily(
         payload["markdown"] = md_text
         return payload
     finally:
-        ledger.close()
+        if ledger is not None:
+            ledger.close()
         if wh_owned is not None:
             wh_owned.close()
 
@@ -574,9 +705,9 @@ def cmd_history(args: argparse.Namespace) -> int:
         initial_equity=Config.ACCOUNT_EQUITY,
     )
     try:
-        include_legacy = not bool(getattr(args, "no_legacy", False))
+        include_legacy = bool(getattr(args, "include_legacy", False))
         rows = ledger.closed_positions(limit=int(getattr(args, "limit", 50) or 50), include_legacy=include_legacy)
-        perf = PerformanceEngine().from_ledger_by_strategy(ledger.conn, weight=1 / 3)
+        perf = PerformanceEngine().from_ledger_by_strategy(ledger.conn, initial_equity=ledger.initial_equity)
         print(f"=== 多策略平台交易历史（显示最近 {len(rows)} 笔） ===")
         for sid, rep in sorted(perf.by_strategy.items()):
             m = rep.metrics
@@ -585,9 +716,10 @@ def cmd_history(args: argparse.Namespace) -> int:
                 f"期望={m['avg_pnl_pct']:+.2f}% 最大回撤={m['max_drawdown_pct']:.2f}%"
             )
         print("---")
-        for r in rows[:20]:
+        for r in rows:
+            label = "归档 " if r.get("archived") else ""
             print(
-                f"  [{r['strategy_id']}] {r['ts_code']} {r['entry_date']}→{r['exit_date']} "
+                f"  {label}[{r['strategy_id']}] {r['ts_code']} {r['entry_date']}→{r['exit_date']} "
                 f"{r['entry_price']:.2f}→{r['exit_price']:.2f} ({r['pnl_pct']:+.2f}%)"
             )
         return 0
@@ -605,6 +737,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     try:
         status = {
             "mode": guard.mode,
+            "risk_pause": ledger.risk_pause(datetime.now().strftime("%Y%m%d"), ledger.equity()),
             "kill_switch": guard.kill_switch_status(),
             "config_hash": digest,
             "enabled_strategies": [m.strategy_id for m in manifests if m.enabled],
@@ -649,6 +782,9 @@ def cmd_buy(args: argparse.Namespace) -> int:
         initial_equity=Config.ACCOUNT_EQUITY,
     )
     try:
+        if ledger.risk_pause(trade_date, ledger.equity(), persist=True):
+            print("账户已暂停新增仓位")
+            return 1
         pos_id = f"pos-{trade_date}-{strategy_id}-{code}"
         trade = Trade(
             trade_id=f"fill-{trade_date}-{strategy_id}-{code}-buy",
@@ -707,7 +843,10 @@ def cmd_sell(args: argparse.Namespace) -> int:
             return 1
         for pos in matches:
             fee_info = FeeModel().calculate(price, pos.qty, "sell")
-            pnl_pct = round((price - pos.entry_price) / pos.entry_price * 100.0, 2) if pos.entry_price > 0 else 0.0
+            if pos.entry_date >= trade_date:
+                raise ValueError("T+1 当日买入不可卖出")
+            basis = pos.entry_price * pos.qty + ledger.buy_cost(pos.position_id)
+            pnl_pct = round((price * pos.qty - fee_info["total_fees"] - basis) / basis * 100, 4)
             trade = Trade(
                 trade_id=f"fill-{trade_date}-{pos.position_id}-sell",
                 position_id=pos.position_id,
@@ -741,12 +880,27 @@ def cmd_sell(args: argparse.Namespace) -> int:
         ledger.close()
 
 
+def cmd_reset_risk(args):
+    ledger = SqliteLedgerAdapter(args.db or Config.DB_PATH, Config.ACCOUNT_EQUITY)
+    try:
+        day = ledger.conn.execute("SELECT MAX(snapshot_date) FROM equity_snapshots").fetchone()[0]
+        ledger.risk_event("RESET", args.reason, day or "", ledger.equity())
+        return 0
+    finally:
+        ledger.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="platform_cli",
         description="DSS 多策略交易平台 CLI（参考信号 + SQLite v3 模拟账本持久化）",
     )
     sub = parser.add_subparsers(dest="command", help="子命令")
+
+    reset = sub.add_parser("reset-risk", help="人工复核后恢复账户新增仓位")
+    reset.add_argument("--db")
+    reset.add_argument("--reason", required=True)
+    reset.set_defaults(func=cmd_reset_risk)
 
     p_run = sub.add_parser("run", help="每日运行多策略决策并按模式落账本")
     p_run.add_argument("--date", type=str, help="交易日期 YYYYMMDD（默认今天）")
@@ -766,6 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hist = sub.add_parser("history", help="查看平仓历史与分策略绩效")
     p_hist.add_argument("--limit", type=int, default=50, help="最多显示条数")
+    p_hist.add_argument("--include-legacy", action="store_true", help="同时列出历史平仓记录")
     p_hist.add_argument("--no-legacy", action="store_true", help="排除 swing-legacy 历史记录")
     p_hist.add_argument("--db", type=str, help="SQLite 账本路径")
     p_hist.set_defaults(func=cmd_history)

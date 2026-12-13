@@ -128,6 +128,22 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS session_signals (
+    trade_date TEXT NOT NULL, strategy_id TEXT NOT NULL, ts_code TEXT NOT NULL,
+    PRIMARY KEY (trade_date, strategy_id, ts_code)
+);
+CREATE TABLE IF NOT EXISTS risk_events (
+    id INTEGER PRIMARY KEY, action TEXT NOT NULL, reason TEXT NOT NULL,
+    trade_date TEXT NOT NULL, sell_rowid INTEGER, equity REAL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daily_marks (
+    trade_date TEXT NOT NULL, position_id TEXT NOT NULL, mark REAL NOT NULL, stale INTEGER NOT NULL,
+    PRIMARY KEY (trade_date, position_id)
+);
+CREATE TABLE IF NOT EXISTS strategy_pnl (
+    trade_date TEXT NOT NULL, strategy_id TEXT NOT NULL, net_pnl REAL NOT NULL, budget REAL NOT NULL,
+    PRIMARY KEY (trade_date, strategy_id)
+);
 CREATE TABLE IF NOT EXISTS data_snapshots (
     as_of TEXT PRIMARY KEY,
     trade_date TEXT,

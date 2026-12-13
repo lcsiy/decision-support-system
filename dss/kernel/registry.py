@@ -63,11 +63,12 @@ class StrategyRegistry:
         from dss.kernel.config import verify_manifest
         from dss.kernel.strategy_config import (
             GlobalRiskConfig,
+            allocation_profile,
             resolve_strategy_config,
             validate_portfolio_config,
         )
 
-        cfg = global_config or GlobalRiskConfig()
+        cfg = global_config or GlobalRiskConfig(max_risk_per_trade_pct=allocation_profile(self).trade_risk)
         effective = []
         for manifest in manifests:
             if not getattr(manifest, "enabled", True):

@@ -272,3 +272,19 @@ class MediumTermRegimePolicy:
 
 def replay(policy: RegimePolicy, snapshot: RegimeSnapshot) -> RegimeDecision:
     return policy.evaluate(snapshot)
+
+
+class RotationRegimePolicy:
+    """弱市收紧策略总市值，避免逐单减半后最低佣金占比过高。"""
+
+    name = "rotation-v1"
+    version = "1.0.0"
+
+    def evaluate(self, snapshot: RegimeSnapshot) -> RegimeDecision:
+        if (not snapshot.data_complete or snapshot.base_regime not in {"uptrend", "range", "downtrend"}
+                or snapshot.breadth_today < 0.10 or snapshot.index_change_pct <= -3):
+            return RegimeDecision(self.name, self.version, snapshot.base_regime, "risk_off",
+                                  False, 0, 0, ("行情缺失或市场急跌",), snapshot)
+        cap = 0.55 if snapshot.base_regime == "downtrend" else 0.90
+        return RegimeDecision(self.name, self.version, snapshot.base_regime, snapshot.base_regime,
+                              True, cap, 1.0, ("按市场状态限制策略总市值",), snapshot)

@@ -65,6 +65,11 @@ class FeeModel:
             "total_fees": round(total, 2),
         }
 
+    def round_trip_pct(self, price: float, qty: int) -> float:
+        """按同价往返估算成本占成交额的百分比，含双边最低佣金和滑点。"""
+        costs = sum(self.calculate(price, qty, side)["total_fees"] for side in ("buy", "sell"))
+        return 100 * round(costs, 2) / (price * qty)
+
     def net_pnl(self, buy_price: float, sell_price: float, qty: int) -> Dict[str, float]:
         buy = self.calculate(buy_price, qty, "buy")
         sell = self.calculate(sell_price, qty, "sell")

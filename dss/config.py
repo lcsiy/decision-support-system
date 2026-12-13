@@ -33,7 +33,7 @@ class Config:
     TUSHARE_TOKEN: str = os.getenv('TUSHARE_TOKEN', '')
 
     # ---- 数据库 ----
-    DB_PATH: str = os.getenv('DB_PATH', str(_PROJECT_ROOT / 'data' / 'decisions.db'))
+    DB_PATH: str = str(_PROJECT_ROOT / os.getenv('DB_PATH', 'data/decisions.db'))
 
     # ---- 并行处理 ----
     MAX_WORKERS: int = int(os.getenv('MAX_WORKERS', '20'))
@@ -97,7 +97,7 @@ class Config:
     MARKET_MIN_SCORE: float = float(os.getenv('MARKET_MIN_SCORE', '50.0'))
 
     # 组合风险预算（用于建议仓位；实盘以账户权益为准）
-    ACCOUNT_EQUITY: float = float(os.getenv('ACCOUNT_EQUITY', '1000000'))
+    ACCOUNT_EQUITY: float = float(os.getenv('ACCOUNT_EQUITY', '100000'))
     RISK_PER_TRADE_PCT: float = float(os.getenv('RISK_PER_TRADE_PCT', '0.005'))
     MAX_SECTOR_PCT: float = float(os.getenv('MAX_SECTOR_PCT', '0.30'))
 
