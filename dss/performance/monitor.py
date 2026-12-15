@@ -27,7 +27,7 @@ def registered(reference, first):
 def monitor(points, day, reference=None):
     points = [p for p in points if p["kind"] == "paper_1430" and p["date"] <= day]
     report = rolling_report(points)
-    report.update(as_of=day, deviations={}, reference=None, forward=None)
+    report.update(as_of=day, deviations={}, deviation_alerts=[], reference=None, forward=None)
     if not points:
         return report
     windows, alerts = report["windows"], report["warnings"]
@@ -40,20 +40,29 @@ def monitor(points, day, reference=None):
     current = windows["current"]
     # 每次连续运行阶段的前 60 个有效日固定留存，不能在看完结果后挑选起止日。
     sequence = points[-current["total"]["days"]:]
-    first = sequence[:60]
-    foreign = any(g["run_id"] != report["run_id"] and (g["exposure"] or g["orders"])
-                  for p in first for g in p["groups"].values())
-    prospective = registered(reference, first[0])
-    sample = period(points[:len(points)-len(sequence)+len(first)], len(first))
+    def mixed(p):
+        return any(g["run_id"] != report["run_id"] and (g["exposure"] or g["orders"])
+                   for g in p["groups"].values())
+
+    # 只排除开头尚未完成交接的观测。首个纯净日后再混入旧仓，不能重选窗口。
+    transition = next((i for i, p in enumerate(sequence) if not mixed(p)), len(sequence))
+    first = sequence[transition:transition+60]
+    foreign = not first or any(map(mixed, first))
+    prospective = registered(reference, sequence[0])
+    stop = len(points)-len(sequence)+transition+len(first)
+    sample = period(points[:stop], len(first)) if first else None
     ready = bool(prospective and len(first) == 60 and sample["complete"] and not foreign
                  and sample["total"]["benchmark_pct"] is not None)
-    report["forward"] = dict(start=current["start"], end=first[-1]["date"], days=len(first),
+    report["forward"] = dict(start=current["start"], end=points[stop-1]["date"], days=len(first),
+                             transition_days=transition, sample_start=first[0]["date"] if first else None,
                              registered_before_start=bool(prospective), mixed=foreign,
-                             status="已收集" if ready else "证据不足", metrics=sample["total"],
+                             status="已收集" if ready else "证据不足", metrics=sample["total"] if sample else None,
                              out_of_sample_positive=(sample["total"]["net_pnl"] > 0 if ready else None))
     if current["total"]["small_sample"]:
         alerts.append("当前运行阶段平仓不足 30 笔，样本不足以判断稳定性")
-    if foreign:
+    if transition:
+        alerts.append(f"版本交接 {transition} 日已单独保留，不计入前向样本")
+    if first and foreign:
         alerts.append("本阶段包含以前版本的持仓，前向样本单独标记")
     if current["total"]["longest_flat"] > 20:
         alerts.append("当前运行阶段连续空仓超过 20 个观测日，请核对暂停或数据缺失")
@@ -96,7 +105,9 @@ def monitor(points, day, reference=None):
             delta = round(a-b, 4)
             deltas[k] = delta
             if abs(delta) >= tolerance:
-                alerts.append(f"近 {label} 日与历史日线的{LABELS[k]}偏差 {delta:+.2f} 个百分点")
+                message = f"近 {label} 日与历史日线的{LABELS[k]}偏差 {delta:+.2f} 个百分点"
+                alerts.append(message)
+                report["deviation_alerts"].append(message)
         report["deviations"][label] = deltas
     if not report["deviations"]:
         alerts.append("暂无同版本完整可比窗口，检查样本天数、缺日和跨版本持仓")

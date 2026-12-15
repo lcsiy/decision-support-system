@@ -5,6 +5,7 @@ import json
 import os
 from tempfile import TemporaryDirectory
 import sqlite3
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,10 @@ CREATE TABLE IF NOT EXISTS minute_batches(
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS minute_runtime(
     day TEXT, slot TEXT, total_seconds REAL, requests INTEGER, bar_error TEXT,
+    PRIMARY KEY(day,slot)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS minute_index_releases(
+    day TEXT, slot TEXT, available_at TEXT NOT NULL,
     PRIMARY KEY(day,slot)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS minute_bar_batches(
@@ -60,6 +65,13 @@ def _cutoff(as_of):
         from zoneinfo import ZoneInfo
         as_of = as_of.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
     return as_of.isoformat(timespec="microseconds"), as_of.strftime("%Y%m%d%H:%M")
+
+
+def _release_join(db):
+    """老库没有延迟发布表，读路径不迁移数据库。"""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='minute_index_releases'").fetchone():
+        return " LEFT JOIN minute_index_releases r ON r.day=q.day AND r.slot=q.slot "
+    return " LEFT JOIN (SELECT NULL AS available_at) r ON 0 "
 
 
 class MinuteStore:
@@ -103,21 +115,44 @@ class MinuteStore:
                        (datetime.now().isoformat(timespec="microseconds"), day, slot))
         return True
 
+    def publish_indices(self, day, slot, rows):
+        """每分钟最多一次补充发布，可追加过期指数的有效报价，原始批次不变。"""
+        if not rows:
+            return 0
+        with self.connect(write=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM minute_index_releases WHERE day=? AND slot=?", (day, slot)).fetchone():
+                return 0
+            stale = {r[0] for r in db.execute("""SELECT code FROM minute_quotes
+                WHERE day=? AND slot=? AND source='live' AND kind='index' AND state='stale'""", (day, slot))}
+            if any(row[:2] != (day, slot) or row[2] not in stale or row[4:6] != ("index", "index_retry")
+                   or row[8] != "ok" for row in rows):
+                raise ValueError("只能补充本轮过期指数")
+            db.executemany(INSERT, rows)
+            db.execute("INSERT INTO minute_index_releases VALUES (?,?,'~pending')", (day, slot))
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE minute_index_releases SET available_at=? WHERE day=? AND slot=?",
+                       (datetime.now().isoformat(timespec="microseconds"), day, slot))
+        return len(rows)
+
     def series(self, day, code, *, as_of=None, end=None):
         """研究时可指定截止时间，旧 CSV 无可靠可用时间，不参与严格时点计算。"""
         query = """SELECT q.* FROM minute_quotes q LEFT JOIN minute_batches b USING(day,slot)
-                   WHERE q.day=? AND q.code=? AND q.state='ok'"""
+                   {join} WHERE q.day=? AND q.code=? AND q.state='ok'
+                   AND (q.source!='index_retry' OR r.available_at < '~')"""
         params = [day, code]
         if as_of is not None:
             stamp, minute = _cutoff(as_of)
-            query += """ AND b.available_at<=? AND q.source='live'
+            query += """ AND b.available_at<=? AND (q.source='live'
+                         OR (q.source='index_retry' AND r.available_at<=?))
                          AND q.timestamp<=? AND q.day||q.slot<=?"""
-            params.extend((stamp, stamp.replace("T", " "), minute))
+            params.extend((stamp, stamp, stamp.replace("T", " "), minute))
         if end:
             query += " AND q.slot<=?"
             params.append(end)
         with self.connect() as db:
-            frame = pd.read_sql_query(query + " ORDER BY q.slot,q.seq", db, params=params)
+            frame = pd.read_sql_query(query.format(join=_release_join(db)) + " ORDER BY q.slot,q.seq", db, params=params)
         if not frame.empty:
             frame["timestamp"] = pd.to_datetime(frame.timestamp)
         return frame
@@ -131,15 +166,33 @@ class MinuteStore:
             batch = db.execute("""SELECT * FROM minute_batches
                 WHERE day=? AND slot=? AND available_at<=?""",
                 (day, slot, stamp)).fetchone()
-            if day + slot > minute or not batch or batch["fresh"] < min_coverage * batch["expected"]:
+            if day + slot > minute or not batch:
                 raise ValueError("该时点尚无满足覆盖率的完整批次")
-            frame = pd.read_sql_query("""SELECT * FROM minute_quotes WHERE day=? AND slot=?
-                AND source='live' AND state='ok' AND timestamp<=? ORDER BY code""",
-                db, params=(day, slot, stamp.replace("T", " ")))
+            frame = pd.read_sql_query(f"""SELECT q.* FROM minute_quotes q {_release_join(db)}
+                WHERE q.day=? AND q.slot=? AND (q.source='live'
+                OR (q.source='index_retry' AND r.available_at<=?))
+                AND q.state='ok' AND q.timestamp<=? ORDER BY q.code""",
+                db, params=(day, slot, stamp, stamp.replace("T", " ")))
             if len(frame) < min_coverage * batch["expected"]:
                 raise ValueError("可见报价不足")
-            frame.attrs["batch"] = dict(batch)
+            frame.attrs["batch"] = dict(batch, visible=len(frame))
             return frame
+
+    def intervals(self, day, code, *, as_of):
+        """实际连续采样点之间的量额增量。保留起止报价时间，不推断分钟内高低价。"""
+        if as_of is None:
+            raise ValueError("区间查询必须指定可用时点")
+        frame = self.series(day, code, as_of=as_of)
+        data = frame[["slot", "code", "timestamp", "price"]].copy()
+        data["start_time"] = frame.timestamp.shift()
+        data["start_price"] = frame.price.shift()
+        data["volume_delta"] = frame.volume.diff()
+        data["amount_delta"] = frame.amount.diff()
+        slot = pd.to_datetime(frame.slot, format="%H:%M")
+        elapsed = frame.timestamp.diff().dt.total_seconds() if len(frame) else pd.Series(dtype=float)
+        valid = (slot.diff().dt.total_seconds().eq(60) & elapsed.between(1, 120)
+                 & data.volume_delta.ge(0) & data.amount_delta.ge(0))
+        return data[valid].reset_index(drop=True)
 
     def publish_bars(self, rows):
         """只记录首次可见版本，重启和重复返回不会覆盖当时的价格。"""
@@ -192,21 +245,23 @@ def session_health(store, day, session):
     start = {"morning": 9 * 60 + 30, "afternoon": 13 * 60}[session]
     slots = [f"{m//60:02}:{m%60:02}" for m in range(start, start + 121)]
     batches = []
-    bars = {}
     runtime = {}
-    bad_index = set()
+    bad_index, recovered = set(), Counter()
     if store.path.exists():
         with store.connect() as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='stock_bars'").fetchone():
-                bars = dict(db.execute("""SELECT slot,count(*) FROM stock_bars WHERE day=? AND available_at NOT LIKE '~%'
-                    AND slot BETWEEN ? AND ? GROUP BY slot""", (day, slots[1], slots[-1])))
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='minute_runtime'").fetchone():
                 runtime = {r["slot"]: r for r in db.execute(
                     "SELECT * FROM minute_runtime WHERE day=? AND slot BETWEEN ? AND ?",
                     (day, slots[0], slots[-1]))}
-            bad_index = {r[0] for r in db.execute("""SELECT DISTINCT slot FROM minute_quotes
-                WHERE day=? AND slot BETWEEN ? AND ? AND kind='index' AND state!='ok'""",
-                (day, slots[0], slots[-1]))}
+            for slot, ok, retried in db.execute(f"""SELECT q.slot,
+                MAX(q.state='ok'), MAX(q.source='index_retry') FROM minute_quotes q {_release_join(db)}
+                WHERE q.day=? AND q.slot BETWEEN ? AND ? AND q.kind='index'
+                AND (q.source='live' OR (q.source='index_retry' AND r.available_at < '~'))
+                GROUP BY q.slot,q.code""", (day, slots[0], slots[-1])):
+                if not ok:
+                    bad_index.add(slot)
+                elif retried:
+                    recovered[slot] += 1
             batches = db.execute("""SELECT * FROM minute_batches
                 WHERE day=? AND slot BETWEEN ? AND ? ORDER BY slot""", (day, slots[0], slots[-1])).fetchall()
     got = {r["slot"] for r in batches}
@@ -215,15 +270,13 @@ def session_health(store, day, session):
         stats = runtime.get(row["slot"])
         return stats["total_seconds"] if stats else row["fetch_seconds"]
 
-    incomplete = [r["slot"] for r in batches if r["available_at"].startswith("~") or r["expected"] != r["received"]
+    snapshot_issues = [r["slot"] for r in batches if r["available_at"].startswith("~") or r["expected"] != r["received"]
                   or r["universe_source"] == "warehouse" or duration(r) >= 60 or r["slot"] in bad_index
-                  or (r["slot"] in runtime and runtime[r["slot"]]["bar_error"])
-                  or r["fresh"] < .98 * r["expected"]
+                  or r["fresh"] + recovered[r["slot"]] < .98 * r["expected"]
                   or set(json.loads(r["problems"])) - {"no_price", "no_volume", "stale"}]
-    from dss.data_layer.minute_feed import INDICES
-    thin_bars = [r["slot"] for r in batches if r["slot"] != slots[0] and
-                 bars.get(r["slot"], 0) < r["expected"] - len(INDICES)]
-    return dict(bar_slots=len(bars), thin_bars=thin_bars, bar_rows=sum(bars.values()), batches=len(got), planned=len(slots), missing=missing, incomplete=incomplete,
+    return dict(snapshot_issues=snapshot_issues, index_issues=sorted(bad_index),
+                batches=len(got), planned=len(slots), missing=missing, incomplete=snapshot_issues,
                 peak_seconds=max((duration(r) for r in batches), default=0),
                 expected=sum(r["expected"] for r in batches), received=sum(r["received"] for r in batches),
-                fresh=sum(r["fresh"] for r in batches))
+                recovered_indices=sum(recovered.values()),
+                fresh=sum(r["fresh"] + recovered[r["slot"]] for r in batches))

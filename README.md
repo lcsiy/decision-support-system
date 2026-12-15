@@ -20,6 +20,8 @@ flowchart TB
         Ops["组合回放 (replay_day)"]
         Check["研发检查 (local_review)"]
         Daily["运维日报 (generate_ops_report)"]
+        Calendar["日历与证券状态 (close_sync)"]
+        Close["晚间补采 (sync_close)"]
         Collector["分钟采集 (MinuteCollector)"]
     end
 
@@ -74,6 +76,12 @@ flowchart TB
     Daily -. "只读" .-> LedgerDB
     Daily -. "匹配运行版本" .-> Trials
     Daily --> Reports
+    Daily --> Close
+    Daily --> Calendar
+    Close --> Calendar
+    Calendar --> WhDB
+    Close --> WhDB
+    Close --> Tushare
     CLI --> Guard
     Boot --> AppKernel
     Boot --> Driven
@@ -215,7 +223,7 @@ sequenceDiagram
 
 **时点与权益**
 
-盘中个股和上证指数必须提供同日行情时间，排除未来或超过 60 秒的报价后重新核算股票覆盖。14:30 缺报价不能用当天收盘价或昨收模拟成交。分钟仓快照与标准线分别完成数据提交后才确认可用时间。CSV 与单股决策补录仅参与盘后兼容读取。
+盘中个股和上证指数必须提供同日行情时间，排除未来或超过 60 秒的报价后重新核算股票覆盖。14:30 缺报价不能用当天收盘价或昨收模拟成交。分钟仓快照完成数据提交后才确认可用时间。CSV 与单股决策补录仅参与盘后兼容读取。
 
 以昨日原始收盘和今日参考昨收的比率衔接价格，滚动特征按当日价格尺度表达。持仓期间的衔接事件写入 `position_adjustments`，按标的持仓和日期去重。模拟账户按分配再投资等价份额估值，退出时结清调整项，保留原始买入股数、交易价格及费用。该估算不包含真实分红到账时间、股息税和碎股交收。手动交易应核对实际持仓变动。
 
@@ -269,7 +277,7 @@ sequenceDiagram
 | 数据库 | 默认路径 | 职责与主要数据 |
 |---|---|---|
 | 行情本地仓 | `data/warehouse/market.db` | [TushareBatchClient](dss/data_layer/batch_client.py) 按日期批量同步 `daily`、`index_daily`、`daily_basic`、`stock_basic`、`stock_st`、`breadth`、`trade_cal` 等，供特征计算与历史回放使用 |
-| 分钟行情库 | `data/minute_data/minutes.db` | [MinuteStore](dss/data_layer/minute_store.py) 分开保存报价快照、股票标准分钟线和采集质量记录 |
+| 分钟行情库 | `data/minute_data/minutes.db` | [MinuteStore](dss/data_layer/minute_store.py) 保存批量报价快照和采集质量记录，兼容旧分钟线 |
 | 交易账本 v3 | `data/decisions.db` | [SqliteLedgerAdapter](dss/adapters/sqlite_ledger.py) 管理日常账户、订单、成交、持仓、净值与决策快照 |
 
 ### 4.2 账本模型与事务一致性
@@ -304,12 +312,12 @@ OpenClaw 在 09:30 和 13:00 启动，按北京时间每分钟约第 8 秒采样
 | 表 | 每日计划 | 数据语义 |
 |---|---|---|
 | `minute_quotes` | 242 轮 | 每 500 只股票一批，指数独立一批。最新价、买一卖一、日内开高低、昨收、当日累计量额和行情时间。缺失或失效的报价保留状态 |
-| `stock_bars` | 240 轮 | `rt_min` 按每批最多 1,000 个代码请求，每轮第 52 秒后不再发起新批次。09:31 和 13:01 开始，按分钟结束时间存 OHLC、当分钟量额。保留零成交记录，策略应另行判断可交易性 |
+| `stock_bars`、`minute_bar_batches` | 无 | 保留历史标准线与请求记录，当前不调取、不纳入快照验收 |
 | `minute_batches`、`minute_runtime` | 每轮 | 股票池来源、应收、实收、有效数量、异常原因、整轮耗时和请求数 |
-| `minute_bar_batches` | 每轮 | 标准线本分钟返回数、缺失数、缺失代码样例、写入数及失败原因 |
+| `minute_index_releases` | 按需 | 14:58 过期指数补充报价的独立发布时间，保留原始快照 |
 | `minute_imports` | 迁移时 | 已导入文件、SHA-256 和行数，防止重复导入 |
 
-按时点查询分钟数据时，传入实际决策时刻 `as_of`，按北京时间筛选。14:30:00 尚未发布的 14:30 数据不能提前用于决策。快照截面默认要求 100% 有效，示例允许少量停牌，覆盖不足时抛出异常。标准线可能延迟或缺失，调用方需检查行数、连续性和成交量。旧 CSV 和决策补录没有可核验的整批发布时间，仅供非严格研究。指数目前只有快照，不能据此推算分钟内高低价。
+按时点查询分钟数据时，传入实际决策时刻 `as_of`，按北京时间筛选。14:30:00 尚未发布的 14:30 数据不能提前用于决策。快照截面默认要求 100% 有效，示例允许少量停牌，覆盖不足时抛出异常。标准线仅供读取已有库存，不会在线补取。旧 CSV 和决策补录没有可核验的整批发布时间，仅供非严格研究。股票和指数均为快照，不能据此推算分钟内高低价。
 
 ```python
 from datetime import datetime
@@ -321,13 +329,14 @@ now = datetime.now().replace(hour=14, minute=30, second=0, microsecond=0)
 day = now.strftime("%Y%m%d")
 quotes = store.cross_section(day, "14:29", as_of=now, min_coverage=0.98)
 history = store.series(day, "000300.SH", as_of=now)
-bars = store.bars(day, code="600036.SH", as_of=now)
-market = store.bars(day, slot="14:29", as_of=now)
+intervals = store.intervals(day, "600036.SH", as_of=now)
 ```
 
-OpenClaw 场次汇总和运维日报检查缺轮、异常批次、指数异常、股票分钟线不足及超时。日志位于 `data/logs/minute_{morning,afternoon}_YYYYMMDD.log`。报价缺失、字段非法或日期错误时按缺口重试一次。标准线接受当前或上一已结束分钟，按首次记录去重。更早缺口保留告警，不用后续价格填补。
+[分钟采集器](dss/interface_layer/minute_collector.py) 每场发布 121 轮快照。3,193 只股票加 7 个指数的正常采样需要 8 次批量报价请求。清单和日历每场单独刷新。遇到缺失、非法、日期错误或指数过期时按缺口重试一次。日志位于 `data/logs/minute_{morning,afternoon}_YYYYMMDD.log`。场次汇总和运维日报检查缺轮、覆盖、耗时和指数有效性，不调用受限的分钟 K 线接口。
 
-[分钟采集器](dss/interface_layer/minute_collector.py) 先将报价与批次状态写入同一事务，再独立发布股票分钟线，最后记录整轮耗时。快照发布成功时，标准分钟线仍可能延迟或缺失。每场应分别核对 121 轮快照和 120 个标准线时点。
+14:58 首次采集仍按计划发布。若指数报价过期，采集器在该分钟第 53 秒对过期指数做一次批量重试。错过重试窗口、跨分钟返回或时间无效时保留异常。补充报价保留原始行情时间，只有发布后才参与截面、序列和覆盖统计。场次最长耗时包含延迟等待，不代表股票快照等待到该时刻才可查询。
+
+`intervals` 只对连续、同场、已发布的实际采样点计算量额差，保留真实报价起止时间，跳过缺轮、午休、时间倒退和量额回退。报价时间不一定恰好相差一分钟，每场最多产生 120 条区间记录。旧标准线仍可通过 `bars` 读取，区间数据不会写入标准线表。
 
 ---
 
@@ -368,7 +377,7 @@ decision-support-system/
 │   ├── data_layer/
 │   │   ├── batch_client.py          # Tushare 批量取数与缓存
 │   │   ├── warehouse.py             # 日线行情仓
-│   │   ├── minute_feed.py           # 股票池、指数、批量报价与标准分钟线
+│   │   ├── minute_feed.py           # 股票池、指数与批量实时报价
 │   │   ├── minute_store.py          # 分钟库事务、时点查询、覆盖检查与备份
 │   │   └── minute_data_repo.py      # 分钟数据访问与旧 CSV 兼容读取
 │   ├── analysis_engine/             # 特征面板与市场状态分类
@@ -388,7 +397,7 @@ decision-support-system/
 │   │   └── trials.py                # 试验登记与版本对照
 │   ├── controls/                    # 运行模式与全局停机开关
 │   ├── governance/                  # 审计、监控与运维告警
-│   ├── ops/                         # 备份与运维支持
+│   ├── ops/                         # 备份、收盘补采、交易日历及在市和退市清单
 │   ├── interface_layer/
 │   │   ├── minute_collector.py      # 上午场、下午场分钟采集入口
 │   │   └── tail_analysis.py         # 独立尾盘分析入口
@@ -406,6 +415,7 @@ decision-support-system/
 │   ├── probe_minute_feed.py         # 隔离临时库的真实接口测速
 │   ├── migrate_minutes.py           # 历史 CSV 迁移与分钟库在线备份
 │   ├── minute_coverage_report.py    # 全市场批次及持仓、信号的分钟覆盖
+│   ├── sync_close.py                # 交易日盘后补齐日线与迟到的辅助数据
 │   └── generate_ops_report.py       # 盘后行情同步与运维日报
 ├── tests/
 │   ├── test_architecture/           # AST 依赖规则、入口与反模式检查
@@ -417,7 +427,7 @@ decision-support-system/
 │   └── test_backtest/               # 回测与数据泄漏检查
 ├── data/                            # 本地生成，不随 Git 发布
 │   ├── warehouse/market.db          # 日线行情仓
-│   ├── minute_data/minutes.db       # 分钟快照与标准分钟线
+│   ├── minute_data/minutes.db       # 批量分钟快照与采集状态
 │   ├── decisions.db                 # 统一模拟交易账本
 │   ├── replays/                     # 历史补跑隔离目录
 │   ├── validation/                  # 本地试验、历史对照和前向验证记录
@@ -475,7 +485,7 @@ DSS_LLM_BACKEND_URL=https://api.deepseek.com
 
 同日重复执行保留首次持久化报告，后续文件用 `attempt_日期_时间_标识` 命名。当次买卖列表只包含新增指令，`daily_fills` 供核对当日累计成交，勿重复跟单。运维日报优先读取原子更新的 `platform_latest_YYYYMMDD.json`，试运行不会更新它。
 
-盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟快照与标准线分开发布，标准线每批最多 1,000 只。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟采集只请求批量实时快照，历史分钟线接口不参与运行。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ```bash
 # 1. 交易日 14:30 运行，以下两个入口任选一个
@@ -509,9 +519,13 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 
 #### 绩效验证与周报
 
+15:20 运维日报在计算持仓天数前检查当日日历。缺少当天记录时，批量校验并补齐截至当日的 31 个自然日。无法确认开市状态时提示日历异常，不猜测漏跑。若日线、市值或两个指数尚未发布，保留待同步状态。
+
+OpenClaw 工作日 18:15 独立运行 `.venv/bin/python scripts/sync_close.py`，核实交易日后补采，同时刷新日历和在市、退市证券状态，保留历史证券。核对 `data/reports/close_sync_YYYYMMDD.json` 中的 `status`、`symbols`、`pending_auxiliary` 和 `empty_auxiliary`，清单同步失败时另有 `symbols_error` 且命令返回非零。涨跌停或 ST 列表空值可能来自发布时间或当日没有记录，不能据此认定核心同步失败。该命令无交易、无消息投递，不替代 14:30 交易入口。
+
 每日仍在 14:30 运行原交易命令。账本沿用 v3，首次运行自动增加两张表。每个交易日按行情时间保留第一次有效的 14:30 模拟观察。收盘重跑、其他分钟、回放、历史补跑和行情阻断单独标记，试运行不写入。持仓的版本归属固定在买入时，退出决策另记当时的运行版本。历史缺少身份的仓位归入 `unknown`，不回填为当前版本。
 
-已有盘后命令 `.venv/bin/python scripts/generate_ops_report.py` 生成以下记录，无须增加定时任务。
+已有盘后命令 `.venv/bin/python scripts/generate_ops_report.py` 生成以下记录。版本交接初期有旧仓或旧仓成交的日期保留在账户统计中。前向窗口从首个无旧仓及其成交的观测日固定起算。尚无平仓时胜率和单笔期望显示为不可用。历史对照的数据缺口只作为提示，实际越过阈值才标记绩效偏差。
 
 | 文件 | 核查内容 |
 |---|---|

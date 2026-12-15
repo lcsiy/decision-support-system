@@ -152,8 +152,9 @@ def main() -> int:
         lines.extend(["", "## 全市场采集（按全天计划核对）", ""])
         for label, h in zip(("上午", "下午"), sessions.values()):
             lines.append(f"- {label}快照 {h['batches']}/{h['planned']} 轮，最慢 {h['peak_seconds']:.2f} 秒，"
-                         f"标准线 {h['bar_slots']}/120 个时点，缺 {len(h['missing'])} 轮，"
-                         f"异常 {len(h['incomplete'])} 轮，标准线不足 {len(h['thin_bars'])} 轮")
+                         f"收到 {h['received']}/{h['expected']} 条，有效 {h['fresh']} 条，"
+                         f"缺 {len(h['missing'])} 轮，快照异常 {len(h['snapshot_issues'])} 轮，"
+                         f"指数异常时点 {','.join(h['index_issues']) or '无'}")
     md_path = report_dir / f"minute_coverage_{args.date}.md"
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

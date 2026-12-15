@@ -6,7 +6,6 @@ import re
 import json
 import time
 import argparse
-import tushare as ts
 import sqlite3
 from contextlib import closing
 from math import isfinite
@@ -155,7 +154,6 @@ class MinuteCollector:
     def __init__(self, config: Config):
         self.config = config
         self.client = TushareClient(config)
-        self.pro = ts.pro_api(config.TUSHARE_TOKEN, timeout=6)
         self.minute_repo = MinuteDataRepository(config.MINUTE_DATA_DIR)
         self.stock_list = []
         self.last_snapshot = 0
@@ -188,7 +186,7 @@ class MinuteCollector:
         day, slot = now.strftime("%Y%m%d"), now.strftime("%H:%M")
         if not self.stock_list:
             return False
-        result = collect_minute(self.minute_repo.store, self.client, self.pro,
+        result = collect_minute(self.minute_repo.store, self.client,
                                 [s.ts_code for s in self.stock_list], day, slot, self.source)
         self.total_updates += 1
         if result["saved"]:

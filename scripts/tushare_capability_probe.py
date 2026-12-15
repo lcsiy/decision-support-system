@@ -123,33 +123,6 @@ def main() -> int:
         },
     })
 
-    # 6. 分钟接口（stk_mins，需高积分；失败则记录降级）
-    try:
-        import tushare as ts
-
-        pro = ts.pro_api(Config.TUSHARE_TOKEN)
-        mins, err, elapsed = timed(
-            pro.stk_mins,
-            ts_code="000001.SZ",
-            freq="1min",
-            start_date="2026-11-25 09:30:00",
-            end_date="2026-11-25 10:00:00",
-        )
-        mins_ok = mins is not None and not getattr(mins, "empty", True)
-    except Exception as exc:  # noqa: BLE001
-        mins, err, elapsed, mins_ok = None, f"{type(exc).__name__}: {exc}", 0.0, False
-    checks.append({
-        "capability": "stk_mins",
-        "ok": mins_ok,
-        "elapsed_s": elapsed,
-        "error": err,
-        "detail": {
-            "rows": int(len(mins)) if mins_ok else 0,
-            "columns": list(mins.columns) if mins_ok else [],
-            "fallback": "不可用则继续用 get_realtime_quotes 逐分钟采集，并在回测中只用日线",
-        },
-    })
-
     report = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "checks": checks,
@@ -172,7 +145,7 @@ def main() -> int:
         "",
         "- `stock_basic` 若按 list_date 倒序返回，选股必须先横截面排序，不能取前 100。",
         "- `adj_factor` 可用则日线统一前复权；不可用则暂停回测/实盘，不得用未复权价格。",
-        "- 实时行情仅用于盘中快照与采集，必须校验行情日期；分钟接口不可用时降级为日线决策。",
+        "- 实时行情仅用于盘中快照与采集，必须校验行情日期；不得使用收盘行情替代盘中报价。",
     ]
     md_path = REPORT_DIR / "tushare_capability_report.md"
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -180,7 +153,7 @@ def main() -> int:
     print("\n".join(lines))
     print(f"\nJSON: {json_path}")
     print(f"Markdown: {md_path}")
-    return 0 if all(c["ok"] for c in checks if c["capability"] != "stk_mins") else 1
+    return 0 if all(c["ok"] for c in checks) else 1
 
 
 if __name__ == "__main__":

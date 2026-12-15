@@ -83,6 +83,8 @@ def test_ops_date_boundaries_and_weekly_updates(tmp_path, paper, monkeypatch):
     assert (tmp_path/"performance_weekly_2026-W50.md").read_text().startswith("# 模拟绩效周报 · 20261208")
     assert "沪深300" in (tmp_path/"ops_report_20261207.md").read_text()
     assert "样本" in (tmp_path/"ops_report_20261207.md").read_text()
+    assert "胜率 —" in (tmp_path/"ops_report_20261207.md").read_text()
+    assert "胜率 —" in one["markdown"]
     assert two["sells"]
 
 

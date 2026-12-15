@@ -194,12 +194,6 @@ def test_backtest_10_stocks_10_days_uses_10_range_calls(tmp_path):
     assert fake.calls["daily"] == 10
 
 
-def test_stk_mins_rejects_full_market(tmp_path):
-    client, fake, wh = make_client(tmp_path)
-    with pytest.raises(ValueError):
-        client.stk_mins_for_codes([f"{i:06d}.SZ" for i in range(51)], "1min", "20260105", "20260105")
-
-
 def test_precompute_breadth_writes_and_resumes(tmp_path):
     client, fake, wh = make_client(tmp_path)
     result = client.precompute_breadth("20260105", "20260106")

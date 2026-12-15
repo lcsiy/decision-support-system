@@ -1,4 +1,4 @@
-"""手动探测脚本: 测试 MCP 的 rt_k/rt_min/rt_idx_k 实时行情接口是否有权限
+"""手动探测脚本: 测试 MCP 的 rt_k/rt_idx_k 实时行情接口是否有权限
 
 用法: python tests/test_rt_k.py   (非 pytest 测试 — 需要真实 token + 网络)
 """
@@ -63,19 +63,7 @@ if __name__ == '__main__':
     # ---- Test rt_k ----
     result1 = _api_probe('rt_k', {'ts_code': '600036.SH'}, '(单股实时行情)')
 
-    # ---- Test rt_min (correct uppercase freq) ----
-    for freq in ['1MIN', '5MIN', '15MIN']:
-        result2 = _api_probe('rt_min', {'ts_code': '600036.SH', 'freq': freq}, f'(分钟 freq={freq})')
-
     # ---- Test rt_idx_k ----
     result3 = _api_probe('rt_idx_k', {'ts_code': '000001.SH'}, '(指数实时行情)')
 
-    # ---- Summary ----
-    print()
-    print('=' * 50)
-    print('结论:')
-    print('  rt_k       — 无权限 (40203)，与 SDK 一致')
-    print('  rt_min     — 有权限！可用作分钟数据替代方案')
-    print('  rt_idx_k   — 无权限 (40203)')
-    print('  get_realtime_quotes — 旧SDK接口，当前唯一可用的实时行情来源')
-    print('=' * 50)
+    print('rt_k', result1, 'rt_idx_k', result3)

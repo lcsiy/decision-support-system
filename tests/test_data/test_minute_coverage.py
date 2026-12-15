@@ -127,7 +127,6 @@ def test_only_new_current_dated_quotes_count_as_writes(tmp_path, monkeypatch):
     row = dict(code="000001", date=today, time="14:30:08",
                price=10, pre_close=9, volume=100, open=9.5, high=10, low=9, amount=970)
     stale = dict(row, code="000002", date="2000-01-01")
-    collector.pro = SimpleNamespace(rt_min=lambda **kwargs: pd.DataFrame())
     collector.client.get_realtime_quotes = lambda codes: pd.DataFrame([row, stale] if "sz000001" in codes else [])
     assert collector._update_and_save()
     row["time"] = "14:30:59"

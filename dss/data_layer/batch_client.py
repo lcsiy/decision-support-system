@@ -58,7 +58,6 @@ _DEFAULT_CONFIGS = {
     "income_vip": ApiConfig(60),
     "fina_indicator_vip": ApiConfig(60),
     "index_daily": ApiConfig(120),
-    "stk_mins": ApiConfig(120),
     "ths_hot": ApiConfig(60),
     "realtime": ApiConfig(120),
 }
@@ -278,36 +277,6 @@ class TushareBatchClient:
 
     def ths_hot(self, trade_date: str, force: bool = False) -> pd.DataFrame:
         return self.call("ths_hot", lambda: self.pro.ths_hot(trade_date=trade_date), force=force, trade_date=trade_date)
-
-    def stk_mins(self, ts_code: str, freq: str, start_date: str, end_date: str, force: bool = False) -> pd.DataFrame:
-        return self.call(
-            "stk_mins",
-            lambda: self.pro.stk_mins(ts_code=ts_code, freq=freq, start_date=start_date, end_date=end_date),
-            force=force,
-            ts_code=ts_code,
-            freq=freq,
-            start_date=start_date,
-            end_date=end_date,
-        )
-
-    def stk_mins_for_codes(
-        self,
-        codes: Sequence[str],
-        freq: str,
-        start_date: str,
-        end_date: str,
-        max_codes: int = 50,
-    ) -> Dict[str, pd.DataFrame]:
-        """分钟线只允许持仓/候选的小集合，禁止全市场逐股循环。"""
-        codes = [str(c) for c in codes]
-        if len(codes) > max_codes:
-            raise ValueError(
-                f"stk_mins 仅允许 <= {max_codes} 只（持仓/候选），收到 {len(codes)} 只"
-            )
-        return {
-            code: self.stk_mins(code, freq, start_date, end_date)
-            for code in codes
-        }
 
     # ------------------------------------------------------------------
     # 实时（关键数据：失败即抛错，不缓存、不回退）

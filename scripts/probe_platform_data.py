@@ -53,7 +53,6 @@ def main() -> int:
         ("dividend", lambda: pro.dividend(ts_code="000001.SZ")),
         ("moneyflow", lambda: pro.moneyflow(ts_code="000001.SZ", trade_date=TRADE_DATE)),
         ("index_daily", lambda: pro.index_daily(ts_code="000001.SH", start_date="20260101", end_date=TRADE_DATE)),
-        ("stk_mins_1m_one_stock", lambda: pro.stk_mins(ts_code="000001.SZ", freq="1min", start_date=f"{TRADE_DATE[:4]}-{TRADE_DATE[4:6]}-{TRADE_DATE[6:]} 09:30:00", end_date=f"{TRADE_DATE[:4]}-{TRADE_DATE[4:6]}-{TRADE_DATE[6:]} 10:00:00")),
         ("ths_hot", lambda: pro.ths_hot(trade_date=TRADE_DATE)),
     ]
 

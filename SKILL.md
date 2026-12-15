@@ -43,7 +43,7 @@ compatibility: python>=3.10 (.venv/bin/python), tushare, pandas, numpy, python-d
 
 同日重复执行保留首次持久化报告，后续文件用 `attempt_日期_时间_标识` 命名。当次买卖列表只包含新增指令，`daily_fills` 供核对当日累计成交，勿重复跟单。运维日报读取最新持久化结果 `platform_latest_YYYYMMDD.json`。
 
-盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟快照与标准线分开发布，标准线每批最多 1,000 只。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
+盘后独立执行 `.venv/bin/python scripts/generate_ops_report.py --sync-close` 可补齐行情并核查当天是否漏跑。分钟采集只请求批量实时快照，历史分钟线接口不参与运行。连续历史对照用 `.venv/bin/python scripts/replay_portfolio.py`，输出目录中 `fixed` 执行暂停，`observe` 仅记录触发情况并继续模拟交易，均使用隔离账户。
 
 ### 运行环境
 在项目根目录（`/home/administrator/.openclaw/workspace/skills/decision-support-system`）下使用项目虚拟环境 `.venv/bin/python` 执行：
@@ -129,6 +129,10 @@ LLM_DIRECTION_ENABLED=false
 
 ### 3. 运维日报与熔断控制（Kill Switch）
 
+日报先核对当日交易日历再计算持仓交易日数。遇到 `CALENDAR_UNKNOWN` 时保留待核实状态，禁止据此补单。18:15 收盘任务补齐日历并刷新在市和退市清单。14:58 过期指数在快照发布后延迟批量重试一次，保留原始和补充记录，重试失败仍须报告。
+
+按每场 121 轮批量快照检查覆盖、时效和指数。禁止访问受限分钟 K 线接口、逐股轮询或因无标准线误报。不能用日内累计高低价冒充标准线。盘后数据尚未发布时参考 `CLOSE_PENDING`，晚间按 `close_sync_YYYYMMDD.json` 核实补采。版本交接期间旧仓仍按原版本归因，首个无旧仓及其成交的观测日起计前向窗口。
+
 沿用原有盘后日报任务。命令同时写入 `data/reports/performance_YYYYMMDD.json`，更新当周 `performance_weekly_YYYY-Www.md`，并在 `data/validation/forward/` 按版本留存前向验证进度。仅统计行情时点在 14:30 这一分钟的有效模拟观察，每日只计一次。日报和周报区分已平仓胜率与含浮盈亏的净收益，提示样本、成本、仓位、基准、走弱与回放偏差。仅转述报告，不能据此停用策略、清仓、改动风控或重复下单。定时任务无需运行研发检查。
 
 ```bash
@@ -155,7 +159,7 @@ DSS_LEGACY_SWING=1 .venv/bin/python -m dss.swing_cli run --dry-run
 # 超短线尾盘分析（14:15-15:00）
 .venv/bin/python -m dss.interface_layer.tail_analysis --top 5
 
-# 沪深主板全量快照、股票一分钟 K 线与 7 个指数快照，存入 data/minute_data/minutes.db
+# 沪深主板全量快照与 7 个指数快照，存入 data/minute_data/minutes.db
 .venv/bin/python -m dss.interface_layer.minute_collector --session morning
 .venv/bin/python -m dss.interface_layer.minute_collector --session afternoon
 
@@ -222,6 +226,9 @@ decision-support-system/
 
 # 运维日报生成 — 交易日 15:20（供 OpenClaw / Feishu 推送）
 20 15 * * 1-5 cd /home/administrator/.openclaw/workspace/skills/decision-support-system && .venv/bin/python scripts/generate_ops_report.py --date $(date +\%Y\%m\%d)
+
+# 盘后补采 — 交易日 18:15，OpenClaw 独立命令任务，不投递消息
+15 18 * * 1-5 cd "$HOME/.openclaw/workspace/skills/decision-support-system" && .venv/bin/python scripts/sync_close.py
 
 # 尾盘分析 — 交易日 14:15（可选）
 15 14 * * 1-5 cd /home/administrator/.openclaw/workspace/skills/decision-support-system && .venv/bin/python -m dss.interface_layer.tail_analysis --cron --top 5

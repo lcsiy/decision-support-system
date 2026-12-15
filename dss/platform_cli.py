@@ -44,7 +44,7 @@ from dss.data_layer.trading_calendar import TradeCalendar, normalize_date
 from dss.data_layer.warehouse import Warehouse
 from dss.decision_core.swing_pool import SwingPool
 from dss.domain.models import MarketSnapshot, OrderIntent, Signal, SignalAction, Trade
-from dss.governance.monitoring import Alert, write_alerts
+from dss.governance.monitoring import Alert, write_alerts, trade_summary
 from dss.kernel.config import ConfigSnapshot, StrategyManifest, load_manifests
 from dss.kernel.registry import StrategyRegistry
 from dss.ledger.fees import FeeModel
@@ -220,8 +220,8 @@ def _render_daily_markdown(payload: Dict[str, Any]) -> str:
         lines.append("")
         for sid, m in sorted(by_strategy.items()):
             lines.append(
-                f"- `{sid}`: 净盈亏 {m.get('net_pnl', 0):+,.2f} 元 | 笔数 {m.get('count', 0)} | 胜率 {m.get('win_rate', 0):.2f}% | "
-                f"单笔期望 {m.get('avg_pnl_pct', 0):+.2f}% | 最大回撤 {m.get('max_drawdown_pct', 0):.2f}%"
+                f"- `{sid}`: 净盈亏 {m.get('net_pnl', 0):+,.2f} 元 | {trade_summary(m)} | "
+                f"最大回撤 {m.get('max_drawdown_pct', 0):.2f}%"
             )
 
     failures = payload.get("failures", [])
@@ -785,8 +785,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         for sid, rep in sorted(perf.by_strategy.items()):
             m = rep.metrics
             print(
-                f"  策略 {sid}: 笔数={m['count']} 胜率={m['win_rate']:.2f}% "
-                f"期望={m['avg_pnl_pct']:+.2f}% 最大回撤={m['max_drawdown_pct']:.2f}%"
+                f"  策略 {sid}: {trade_summary(m)} 最大回撤={m['max_drawdown_pct']:.2f}%"
             )
         print("---")
         for r in rows:

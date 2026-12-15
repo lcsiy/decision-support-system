@@ -70,6 +70,9 @@ def test_deviation_only_for_matching_prior_reference_and_complete_samples():
     assert monitor(paper[:59], "20250502", reference)["forward"]["out_of_sample_positive"] is None
     assert result["deviations"]["20"]["return_pct"] < 0
     assert any("偏差" in w for w in result["warnings"])
+    assert result["deviation_alerts"]
+    first = monitor(paper[:1], paper[0]["date"], dict(reference, market_gaps=["gap"]))
+    assert any("偏差" in w for w in first["warnings"]) and not first["deviation_alerts"]
     assert any("走弱" in w for w in result["warnings"])
     for mismatch in (dict(run_id="b"), dict(cutoff="20250503"), dict(created="20250503")):
         assert not monitor(paper, "20250502", {**reference, **mismatch})["deviations"]
@@ -84,3 +87,20 @@ def test_first_day_loss_counts_as_drawdown_and_zero_supervision_is_not_success()
     old = points(2)
     old[-1]["outside_session"] = True
     assert not period(old)["complete"]
+
+
+def test_upgrade_does_not_permanently_taint_forward_sample():
+    from dss.performance.monitor import monitor
+    data = points(65)
+    old = dict(data[0]["groups"]["alpha@a"], run_id="old", net_pnl=0, realized=0,
+               trades=[], exposure=1000, fees=0, slippage=0, orders=0)
+    data[0]["groups"]["alpha@old"] = old
+    data[1]["groups"]["alpha@old"] = dict(old, exposure=0, orders=1)
+    baseline = dict(run_id="a", cutoff="20241231", created="20250101", windows={})
+    start = monitor(data[:2], data[1]["date"], baseline)["forward"]
+    assert start["days"] == 0 and start["mixed"]
+    end = monitor(data, data[-1]["date"], baseline)["forward"]
+    assert end["transition_days"] == 2 and end["days"] == 60
+    assert end["sample_start"] == data[2]["date"] and end["end"] == data[61]["date"]
+    assert end["registered_before_start"] and not end["mixed"]
+    assert end["metrics"]["net_pnl"] == -6000
