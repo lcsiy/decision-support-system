@@ -155,6 +155,11 @@ def render_comparison(result):
              "开发期与历史复核期独立回放。历史结果可能已被查看，不能替代新版本的 14:30 前向验证。"
              "压力值按原成交额外扣一次成本。子策略按账户本金计算贡献。",
              f"同口径已登记 {result['family']['count']} 次试验。校正统计仅使用开发期。"]
+    if "behavior" in result:
+        b = result["behavior"]
+        lines.append(f"逐日行为核对 {b['days']} 日，差异 {len(b['differences'])} 日，"
+                     f"组合验证身份{'变化' if b['reset'] else '延续'}。")
+        lines.extend(f"- {day}　{', '.join(fields)}" for day, fields in b["differences"].items())
     if result["plan"].get("resumed_without_quote"):
         lines += ["", "**行情证据不完整**　以下复牌记录缺少日线，未补造报价，结果仅供诊断。",
                   *[f"- {d}　{s}" for d, s in result["plan"]["resumed_without_quote"]]]

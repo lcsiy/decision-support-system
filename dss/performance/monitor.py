@@ -2,6 +2,7 @@
 from datetime import datetime
 from math import isfinite
 
+from dss.performance.continuity import project, stage_start, change
 from dss.performance.windows import rolling_report, period
 
 # 百分点差异只作为人工复核线，均不修改风控或策略预算。
@@ -13,7 +14,7 @@ LABELS = {"return_pct": "净收益", "max_drawdown_pct": "回撤", "win_rate": "
 
 def registered(reference, first):
     """以真实登记时间防止盘后补做回放被认作事前验证。旧记录缺时分时只接受更早日期。"""
-    if not reference or reference.get("run_id") != first["run_id"]:
+    if not reference or reference.get("run_id") != first.get("software_run", first["run_id"]):
         return False
     if (not reference.get("cutoff") or reference["cutoff"] >= first["date"]
             or reference.get("validation_end", "") >= first["date"]):
@@ -22,6 +23,49 @@ def registered(reference, first):
     if stamp:
         return stamp < first["date"] + "143000"
     return bool(reference.get("created") and reference["created"] < first["date"])
+
+
+def forward_window(points, reference):
+    # 每次连续运行阶段的前 60 个有效日固定留存，不能在看完结果后挑选起止日。
+    sequence = points[stage_start(points):]
+    def mixed(p):
+        return any(g["run_id"] != points[-1]["run_id"] and (g["exposure"] or g["orders"])
+                   for g in p["groups"].values())
+
+    # 只排除开头尚未完成交接的观测。首个纯净日后再混入旧仓，不能重选窗口。
+    transition = next((i for i, p in enumerate(sequence) if not mixed(p)), len(sequence))
+    first = sequence[transition:transition+60]
+    foreign = not first or any(map(mixed, first))
+    prospective = registered(reference, sequence[0])
+    stop = len(points)-len(sequence)+transition+len(first)
+    sample = period(points[:stop], len(first)) if first else None
+    ready = bool(prospective and len(first) == 60 and sample["complete"] and not foreign
+                 and sample["total"]["benchmark_pct"] is not None)
+    return dict(start=sequence[0]["date"], end=points[stop-1]["date"], days=len(first),
+                registration_run=sequence[0].get("software_run", sequence[0]["run_id"]),
+                transition_days=transition, sample_start=first[0]["date"] if first else None,
+                registered_before_start=bool(prospective), mixed=foreign,
+                status="已收集" if ready else "证据不足", metrics=sample["total"] if sample else None,
+                out_of_sample_positive=(sample["total"]["net_pnl"] > 0 if ready else None))
+
+
+def continuous_report(points, day, identities, reference_for):
+    points = [p for p in points if p["kind"] == "paper_1430" and p["date"] <= day]
+    if not points:
+        return monitor([], day)
+
+    def reference(rows):
+        return reference_for(rows[stage_start(rows)]["software_run"])
+
+    portfolio = project(points, identities)
+    summary = monitor(portfolio, day, reference(portfolio))
+    run = points[-1]["run_id"]
+    summary.update(software_run=run, change=change(portfolio, identities), strategies={})
+    for sid, key in identities.get(run, {}).get("strategies", {}).items():
+        rows = project(points, identities, sid)
+        forward = forward_window(rows, reference(rows))
+        summary["strategies"][sid] = dict(forward, validation_id=key, change=change(rows, identities))
+    return summary
 
 
 def monitor(points, day, reference=None):
@@ -38,31 +82,15 @@ def monitor(points, day, reference=None):
     if week_days:
         windows["week"] = period(points, week_days)
     current = windows["current"]
-    # 每次连续运行阶段的前 60 个有效日固定留存，不能在看完结果后挑选起止日。
-    sequence = points[-current["total"]["days"]:]
-    def mixed(p):
-        return any(g["run_id"] != report["run_id"] and (g["exposure"] or g["orders"])
-                   for g in p["groups"].values())
-
-    # 只排除开头尚未完成交接的观测。首个纯净日后再混入旧仓，不能重选窗口。
-    transition = next((i for i, p in enumerate(sequence) if not mixed(p)), len(sequence))
-    first = sequence[transition:transition+60]
-    foreign = not first or any(map(mixed, first))
-    prospective = registered(reference, sequence[0])
-    stop = len(points)-len(sequence)+transition+len(first)
-    sample = period(points[:stop], len(first)) if first else None
-    ready = bool(prospective and len(first) == 60 and sample["complete"] and not foreign
-                 and sample["total"]["benchmark_pct"] is not None)
-    report["forward"] = dict(start=current["start"], end=points[stop-1]["date"], days=len(first),
-                             transition_days=transition, sample_start=first[0]["date"] if first else None,
-                             registered_before_start=bool(prospective), mixed=foreign,
-                             status="已收集" if ready else "证据不足", metrics=sample["total"] if sample else None,
-                             out_of_sample_positive=(sample["total"]["net_pnl"] > 0 if ready else None))
+    forward = forward_window(points, reference)
+    report["forward"] = forward
+    transition = forward["transition_days"]
+    prospective = forward["registered_before_start"]
     if current["total"]["small_sample"]:
         alerts.append("当前运行阶段平仓不足 30 笔，样本不足以判断稳定性")
     if transition:
         alerts.append(f"版本交接 {transition} 日已单独保留，不计入前向样本")
-    if first and foreign:
+    if forward["days"] and forward["mixed"]:
         alerts.append("本阶段包含以前版本的持仓，前向样本单独标记")
     if current["total"]["longest_flat"] > 20:
         alerts.append("当前运行阶段连续空仓超过 20 个观测日，请核对暂停或数据缺失")
@@ -124,7 +152,15 @@ def render(report, *, detailed=False):
     if report["windows"]:
         forward = report["forward"]
         lines.append(f"前向记录 {forward['days']}/60 日，{forward['status']}。")
-        lines.extend([f"运行版本 {report['run_id'][:12]}，按有效观测日统计。净收益含浮盈亏，胜率只计已平仓交易。",
+        if "software_run" in report:
+            update = report["change"]
+            lines.append(f"软件运行 {report['software_run'][:12]} · 组合验证 {report['run_id'][:12]} · "
+                         f"{update['reason']}，{'重新验证' if update['reset'] else '未重置'}。")
+            for sid, info in report["strategies"].items():
+                action = "重新验证" if info["change"]["reset"] else "未重置"
+                lines.append(f"- {sid} · {info['validation_id'][:12]} · {info['days']}/60 日，"
+                             f"{info['status']}，交接 {info['transition_days']} 日，{action}。")
+        lines.extend([f"验证版本 {report['run_id'][:12]}，按有效观测日统计。净收益含浮盈亏，胜率只计已平仓交易。",
                       "", "|窗口|天数|净盈亏/元|净收益|最大回撤|胜率/笔数|利润因子|成本/元|均仓|持仓日|最长空仓|沪深300|超额/百分点|",
                       "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
         names = {"all": "累计", "current": "本版本运行期", "week": "本周"}

@@ -133,7 +133,7 @@ LLM_DIRECTION_ENABLED=false
 
 按每场 121 轮批量快照检查覆盖、时效和指数。禁止访问受限分钟 K 线接口、逐股轮询或因无标准线误报。不能用日内累计高低价冒充标准线。盘后数据尚未发布时参考 `CLOSE_PENDING`，晚间按 `close_sync_YYYYMMDD.json` 核实补采。版本交接期间旧仓仍按原版本归因，首个无旧仓及其成交的观测日起计前向窗口。
 
-沿用原有盘后日报任务。命令同时写入 `data/reports/performance_YYYYMMDD.json`，更新当周 `performance_weekly_YYYY-Www.md`，并在 `data/validation/forward/` 按版本留存前向验证进度。仅统计行情时点在 14:30 这一分钟的有效模拟观察，每日只计一次。日报和周报区分已平仓胜率与含浮盈亏的净收益，提示样本、成本、仓位、基准、走弱与回放偏差。仅转述报告，不能据此停用策略、清仓、改动风控或重复下单。定时任务无需运行研发检查。
+沿用原有盘后日报任务。命令同时写入 `data/reports/performance_YYYYMMDD.json`，更新当周 `performance_weekly_YYYY-Www.md`，并在 `data/validation/forward/` 和 `data/validation/strategy_forward/` 分别留存组合及各策略的首 60 日。按日报说明转述是否重置、原因和交接天数。软件版本更新可延续原验证，不能据此清零或改写登记。仅统计行情时点在 14:30 这一分钟的有效模拟观察，每日只计一次。日报和周报区分已平仓胜率与含浮盈亏的净收益，提示样本、成本、仓位、基准、走弱与回放偏差。仅转述报告，不能据此停用策略、清仓、改动风控或重复下单。定时任务无需运行研发检查。
 
 ```bash
 # 生成运维日报（输出 data/reports/ops_report_YYYYMMDD.md，供 Feishu/cron 推送）

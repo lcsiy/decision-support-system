@@ -20,8 +20,8 @@ from dss.config import Config
 from dss.data_layer.warehouse import Warehouse
 from dss.governance.monitoring import Alert, build_ops_report, check_alerts, write_alerts
 from dss.performance.metrics import PerformanceEngine
-from dss.performance.observations import read_observations
-from dss.performance.monitor import monitor, render
+from dss.performance.observations import read_observations, read_identities
+from dss.performance.monitor import continuous_report, render
 from dss.ops.close_sync import sync_day, sync_calendar
 from dss.data_layer.batch_client import TushareBatchClient
 
@@ -71,23 +71,26 @@ def _publish(path, content):
         temp.unlink(missing_ok=True)
 
 
-def performance_report(points, day, report_dir, validation_dir):
-    ref = None
-    if points:
-        path = validation_dir / "references" / (points[-1]["run_id"] + ".json")
-        if path.is_file():
-            ref = json.loads(path.read_text(encoding="utf-8"))
-    summary = monitor(points, day, ref)
+def performance_report(points, day, report_dir, validation_dir, identities=None):
+    def reference(run):
+        path = validation_dir / "references" / (run + ".json")
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+    summary = continuous_report(points, day, identities or {}, reference)
     report_dir.mkdir(parents=True, exist_ok=True)
     _publish(report_dir / f"performance_{day}.json",
              json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
     if summary["forward"]:
-        forward = summary["forward"]
-        record = validation_dir/"forward"/summary["run_id"]/(forward["start"]+".json")
-        record.parent.mkdir(parents=True, exist_ok=True)
-        if not record.exists() or json.loads(record.read_text())["end"] <= forward["end"]:
-            _publish(record, json.dumps(dict(forward, run_id=summary["run_id"], reference=summary["reference"]),
-                                       ensure_ascii=False, allow_nan=False, indent=2)+"\n")
+        def save_window(folder, key, forward, **metadata):
+            record = validation_dir/folder/key/(forward["start"]+".json")
+            record.parent.mkdir(parents=True, exist_ok=True)
+            if not record.exists() or json.loads(record.read_text())["end"] <= forward["end"]:
+                _publish(record, json.dumps(dict(forward, run_id=key, **metadata),
+                                            ensure_ascii=False, allow_nan=False, indent=2)+"\n")
+
+        save_window("forward", summary["run_id"], summary["forward"], reference=summary["reference"])
+        for sid, row in summary["strategies"].items():
+            save_window("strategy_forward", row["validation_id"], row, strategy_id=sid)
     year, week, _ = datetime.strptime(day, "%Y%m%d").isocalendar()
     weekly = report_dir / f"performance_weekly_{year}-W{week:02}.md"
     # 补出旧日报不能回退同一周已生成的新报告。
@@ -122,6 +125,8 @@ def main() -> int:
     strategy_metrics = {}
     positions = {}
     points = []
+    identities = {}
+    identity_error = None
     db_path = Path(Config.DB_PATH)
     if db_path.exists():
         conn = sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro", uri=True)
@@ -131,6 +136,10 @@ def main() -> int:
             perf = PerformanceEngine().from_ledger_by_strategy(
                 conn, initial_equity=Config.ACCOUNT_EQUITY, as_of=args.date)
             points = read_observations(conn, args.date)
+            try:
+                identities = read_identities(conn, args.date, Config.DATA_DIR/"validation")
+            except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+                identity_error = type(exc).__name__
             strategy_metrics = {
                 sid: rep.metrics for sid, rep in perf.by_strategy.items()
             }
@@ -242,7 +251,9 @@ def main() -> int:
     performance_text = ""
     if expected or (points and points[-1]["date"] == args.date):
         try:
-            summary = performance_report(points, args.date, Config.REPORT_DIR, Config.DATA_DIR/"validation")
+            if identity_error:
+                raise ValueError(f"验证身份读取失败 {identity_error}")
+            summary = performance_report(points, args.date, Config.REPORT_DIR, Config.DATA_DIR/"validation", identities)
             performance_text = render(summary)
             for message in summary["warnings"]:
                 deviation = message in summary["deviation_alerts"]

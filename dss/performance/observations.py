@@ -109,3 +109,31 @@ def read_observations(conn, end, kind="paper_1430"):
     return [json.loads(row[0]) for row in conn.execute(
         "SELECT payload FROM performance_sessions WHERE kind=? AND trade_date<=? ORDER BY trade_date",
         (kind, end))]
+
+
+def read_identities(conn, end, validation_dir):
+    """原始账本只读。旧记录仅接受核验过的精确版本与事前登记组合。"""
+    from dss.kernel.config import config_hash
+
+    identities = {}
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='performance_versions'").fetchone():
+        return identities
+    path = validation_dir / "continuity.json"
+    legacy = json.loads(path.read_text()) if path.exists() else {}
+    for run, raw in conn.execute("SELECT run_id,definition FROM performance_versions WHERE first_date<=?", (end,)):
+        definition = json.loads(raw)
+        if config_hash(definition) != run:
+            continue
+        if "validation" in definition:
+            identities[run] = definition["validation"]
+            continue
+        proof = legacy.get("runs", {}).get(run)
+        if not proof:
+            continue
+        ref = validation_dir/"references"/(run+".json")
+        if (ref.is_file() and config_hash(json.loads(ref.read_text())) == proof["reference"]
+                and proof["trace"] == legacy["trace"] and legacy["trace"]
+                and config_hash({k: v for k, v in definition.items() if k != "code"}) == legacy["settings"]
+                and config_hash(legacy["validation"]["components"]) == legacy["validation"]["portfolio"]):
+            identities[run] = legacy["validation"]
+    return identities

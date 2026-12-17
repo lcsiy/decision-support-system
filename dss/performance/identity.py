@@ -2,15 +2,17 @@
 from dataclasses import asdict
 from functools import lru_cache
 import hashlib
+import json
 from pathlib import Path
 
-from dss.kernel.config import config_hash
+from dss.kernel.config import canonical_json, config_hash
+from dss.performance.behavior import validation_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def execution_file(path: Path) -> bool:
-    """验证触发条件和版本指纹共用同一组路径，含新增和删除的交易模块。"""
+    """沿用原始交易源码范围，供旧运行记录复核。"""
     if path.parts[:1] != ("dss",) or path.suffix != ".py":
         return False
     if path.parts[1] in {"performance", "backtest"}:
@@ -24,14 +26,19 @@ def _digest(path, mtime_ns, size):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def source_id(root=ROOT):
+def source_id(root=ROOT, *, full=False):
     hashes = {}
     for path in (root/"dss").rglob("*.py"):
         relative = path.relative_to(root)
-        if execution_file(relative):
+        if full or execution_file(relative):
             stat = path.stat()
             hashes[relative.as_posix()] = _digest(path, stat.st_mtime_ns, stat.st_size)
     return config_hash(hashes)
+
+
+@lru_cache(maxsize=128)
+def _validation(encoded):
+    return validation_identity(json.loads(encoded))
 
 
 def identity(manifests, registry, fees, initial, replay):
@@ -45,4 +52,6 @@ def identity(manifests, registry, fees, initial, replay):
     if replay and replay.registry:
         data["overrides"] = [asdict(s.metadata) for s in registry.enabled()]
         data["max_positions"] = replay.max_positions
+    data["software"] = source_id(full=True)
+    data["validation"] = _validation(canonical_json(data))
     return config_hash(data), data

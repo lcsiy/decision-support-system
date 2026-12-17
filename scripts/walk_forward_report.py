@@ -22,6 +22,7 @@ from dss.backtest.validation import (
     two_x_cost_stress,
 )
 from dss.performance.metrics import compute_trade_metrics
+from dss.kernel.config import config_hash
 
 
 def load_reports(strategy: str, years):
@@ -73,6 +74,29 @@ def metrics_for(reports, years, trials):
     return metrics, stressed, dsr
 
 
+def portfolio_id(run_id):
+    """年度对照沿用已登记组合的验证身份，不借用其他资金配置下的策略贡献。"""
+    if not re.fullmatch(r"[a-f0-9]{64}", run_id or ""):
+        return None
+    root = _PROJECT_ROOT/"data/validation"
+    path = root/"references"/(run_id+".json")
+    if not path.exists():
+        return run_id
+    reference = json.loads(path.read_text())
+    if reference.get("run_id") != run_id:
+        return None
+    validation = reference.get("validation")
+    if not validation and (root/"continuity.json").exists():
+        proof = json.loads((root/"continuity.json").read_text())
+        row = proof.get("runs", {}).get(run_id)
+        if row and row.get("reference") == config_hash(reference) and row.get("trace") == proof.get("trace"):
+            validation = proof.get("validation")
+    if not validation:
+        return run_id
+    key = validation.get("portfolio")
+    return key if key == config_hash(validation.get("components")) else None
+
+
 def forward_evidence(run_id, test_year):
     """只认同版本、在年度复核之后开始的首段预登记观察，不能挑表现最好的区间。"""
     if not re.fullmatch(r"[a-f0-9]{64}", run_id or ""):
@@ -114,12 +138,13 @@ def main() -> int:
     test_metrics, test_stressed, test_dsr = metrics_for(reports, [args.test_year], len(family))
     cost_ok = reports.get(args.test_year, {}).get("cost_stress_positive") if "double_cost_net" in test_metrics else None
     # 年度历史复核可以否决方案。正收益仍须有独立登记的样本外证据。
-    stable = complete and len(train_years) >= 3 and test_metrics.get("run_id") and all(
-        reports[y]["metrics"].get("run_id") == test_metrics["run_id"] for y in train_years)
+    key = portfolio_id(test_metrics.get("run_id"))
+    stable = complete and len(train_years) >= 3 and key and all(
+        portfolio_id(reports[y]["metrics"].get("run_id")) == key for y in train_years)
     evidence = {**test_metrics, "dsr": test_dsr if stable else None, "pbo": pbo if stable else None,
                 "cost_stress_positive": cost_ok}
     if stable:
-        evidence["out_of_sample_positive"] = forward_evidence(test_metrics["run_id"], args.test_year)
+        evidence["out_of_sample_positive"] = forward_evidence(key, args.test_year)
     gate_ok, reasons = check_live_gate(evidence, paper_weeks=args.paper_weeks)
 
     version = args.strategy.rsplit("-", 1)[-1]  # v1 / v2

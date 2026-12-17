@@ -93,7 +93,10 @@ def verify_changes(dest, changed, *, run=subprocess.run):
     """导出 Git 基线，受检侧一律用刚验证过的工作区或暂存快照。"""
     manifests = {p.as_posix() for p in changed if p.match("config/strategies*.json")
                  and len(p.parts) == 2 and (dest/p).is_file()}
-    if any(execution_file(p) or p.as_posix() == "scripts/replay_portfolio.py" for p in changed):
+    if any(execution_file(p) or p.as_posix() in {
+        "scripts/replay_portfolio.py", "dss/performance/behavior.py", "dss/performance/identity.py",
+        "dss/performance/trace.py", "scripts/validate_strategy.py", "scripts/validation_worker.py"
+    } for p in changed):
         manifests.add("config/strategies.json")
     if not manifests:
         return

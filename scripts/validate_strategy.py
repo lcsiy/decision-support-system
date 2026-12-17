@@ -131,7 +131,7 @@ def worker(root, temp, dest, plan):
 def trial(root, manifest, temp, plan, directory, name):
     from dss.performance.trials import build_trial, save_json
 
-    spec = {"code": source_id(root), "manifest": json.loads((root/manifest).read_text()),
+    spec = {"code": source_id(root), "software": source_id(root, full=True), "manifest": json.loads((root/manifest).read_text()),
             "runner": hashlib.sha256((root/"scripts/replay_portfolio.py").read_bytes()).hexdigest(),
             "plan": plan}
     key = config_hash(spec)
@@ -145,6 +145,19 @@ def trial(root, manifest, temp, plan, directory, name):
     dest = temp / name
     worker(root, temp, dest, dict(plan, manifest=manifest))
     record = build_trial(dest, spec, temp/"warehouse/market.db")
+    if "run_id" in record:
+        from dss.performance.behavior import validation_identity
+        from dss.performance.trace import daily_trace
+        record["trace"] = {}
+        for part, dates in plan["periods"].items():
+            folder = dest/part/"actual"
+            with closing(sqlite3.connect((folder/"ledger.db").as_uri()+"?mode=ro", uri=True)) as db:
+                record["trace"].update(daily_trace(folder, dates, db))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='performance_versions'").fetchone():
+                    stored = db.execute("SELECT definition FROM performance_versions WHERE run_id=?",
+                                        (record["run_id"],)).fetchone()
+                    definition = json.loads(stored[0])
+                    record["identity"] = definition.get("validation") or validation_identity(definition, root)
     save_json(target, record)
     return record
 
@@ -163,14 +176,18 @@ def verify(base, candidate, market, directory, manifests, revision):
             original = manifest if (base/manifest).is_file() else MANIFEST
             before = trial(base, original, temp, plan, directory, f"old-{index}")
             after = trial(candidate, manifest, temp, plan, directory, f"new-{index}")
-            result = dict(plan=plan, before=before["run_id"], after=after["run_id"],
+            from dss.performance.trace import compare_behavior
+            behavior = compare_behavior(before, after)
+            result = dict(behavior=behavior, plan=plan, before=before["run_id"], after=after["run_id"],
                           before_trial=config_hash(before["spec"]), after_trial=config_hash(after["spec"]),
                           manifest=manifest, revision=revision, comparison=compare(before, after),
                           family=family_summary(directory/"trials", after))
             dest = directory/"comparisons"/config_hash([result["before_trial"], result["after_trial"]])
             save_json(dest/"comparison.json", result)
             (dest/"comparison.md").write_text(render_comparison(result))
-            reference = dict(run_id=after["run_id"], cutoff=plan["periods"]["development"][-1],
+            if behavior["missed"]:
+                raise ValueError(f"验证身份未覆盖交易变化，请修正规则依赖 {behavior['missed'][:5]}")
+            reference = dict(validation=after["identity"], run_id=after["run_id"], cutoff=plan["periods"]["development"][-1],
                              validation_end=plan["cutoff"], created=after["created"],
                              market_gaps=plan["resumed_without_quote"],
                              registered_at=datetime.now().strftime("%Y%m%d%H%M%S"),
